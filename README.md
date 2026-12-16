@@ -9,6 +9,126 @@
 
 This is a dual-T4 adaptation of the [official SparseCam4D implementation](https://github.com/inspatio/sparse-cam4d). It retains the VGGT + ViewCrafter pipeline, original scene layout, 4D Gaussian/HexPlane model, losses and evaluation.
 
+**PP02 from four MP4s with Wan Enhanced:** use the [separate dual-T4 launcher](#pp02-wan-enhanced-on-two-t4s) below. Skip the ViewCrafter installation and PNG workflow for this path.
+
+## PP02 Wan Enhanced on two T4s
+
+[`scripts/pp02_enhanced.py`](scripts/pp02_enhanced.py) runs the pinned native
+[`jiaweit2/sparse-cam4d`](https://github.com/jiaweit2/sparse-cam4d) video pipeline.
+It selects `SPARSECAM4D_GPU_PROFILE=dual-t4`, `arc150` and, by default,
+`wan-enhanced`: four real cameras and eight virtual poses in each of three
+gaps (24 virtual). The arc is calibrated, not a forced 150-degree orbit.
+Only native `run.py` manages its Python, CUDA, VGGT, Wan and training dependencies.
+Don't activate the ViewCrafter environment or launch two trainers.
+
+### Bring the exact source to the GPU host
+
+Use a native Git checkout at the exact revision shown by
+`python3 scripts/pp02_enhanced.py --help` as `--source`, or make a
+small, self-contained Git bundle on the machine
+with that checkout. No push, public commit or access to the native repository
+from the GPU host is required.
+
+```bash
+python3 scripts/pp02_enhanced.py --source /path/to/native-checkout \
+    --export-source "$HOME/pp02-native.bundle"
+```
+
+Transfer **only** `scripts/pp02_enhanced.py` and `pp02-native.bundle` as
+code. The export uses a new parentless commit of the pinned runtime files
+and Git submodule references, not the native repository's history, `4DGS/`,
+local edits, weights or outputs. Do **not** bundle the original branch or
+copy its `.git` directory: it contains recordings. The launcher checks the
+code tree before using an isolated checkout under `--work-dir`; it never
+updates or bootstraps the source checkout. Keep the bundle available for reuse.
+
+### Check input, then try the hardware
+
+Use x86-64 Ubuntu 22.04/24.04, system Python 3 with `venv`, Git,
+`build-essential`, CA certificates, an NVIDIA driver compatible with CUDA
+12.4 and HTTPS access for packages, the pinned VGGT submodule and any
+uncached weights. Provide **two free Tesla T4s**. Each has about 15 GiB
+of independent VRAM, not a pooled 30 GiB. The native runtime checks each card.
+The launcher preserves a two-device `CUDA_VISIBLE_DEVICES` assignment
+(default `0,1`) and targets compute capability 7.5.
+
+Mount persistent writable disk **outside the source and recordings**.
+For an empty cache budget 40 GB for native setup/builds plus 40.12 GB for
+the Wan preset including VGGT and AlexNet. Allow about **15 GB more for the
+trial** and **88 GB more for a separate 114-frame Enhanced run**. The
+launcher estimates uncompressed 720p targets, correspondence arrays, masks
+and checkpoint space, credits cached files/partial downloads, and adds
+budgets sharing one filesystem before GPU launch. Compression, checkpoints
+and provider quotas vary; `df` cannot see every quota. Don't rely on
+`/kaggle/working`, temporary notebook disk or a single Kaggle session for
+the full job. Native model verification still checks SHA-256.
+
+On the host, supply the videos separately. Use a directory with **only**
+one `pp_02_back_to_mat_0[2-5]_*.mp4` for each camera 02, 03, 04, 05,
+in that physical order. If starting with the five-camera folder, explicitly
+select those four once with persistent links (camera 01 stays untouched):
+
+```bash
+originals=/mnt/input/pp_02_back_to_mat
+videos=/mnt/persistent/pp02-02-05
+mkdir "$videos" && ln -s "$originals"/pp_02_back_to_mat_0[2-5]_*.mp4 "$videos/"
+```
+
+From the directory containing the transferred script, in Bash:
+
+```bash
+export SPARSECAM4D_MODEL_DIR=/mnt/persistent/models  # or reuse a writable native model cache
+pp02=(python3 pp02_enhanced.py --source "$HOME/pp02-native.bundle" "$videos"
+      --work-dir /mnt/persistent/pp02-work --output-root /mnt/persistent/results)
+"${pp02[@]}" --check-input
+```
+
+This checks all four videos on CPU (may install decoder packages; no models
+or scene). Confirm `cam00` through `cam03` map to 02 through 05 and check
+physical order and content synchronization yourself. For a direct local
+checkout, substitute its path for the bundle and use the script's actual
+path. Without overrides the model and result directories are `models/` and
+`results/` under `--work-dir`. Keep the work path free of spaces.
+
+```bash
+"${pp02[@]}" --smoke
+```
+
+This is **real inference**, not a quick import check: 17 synchronized
+frames at the native 1280x720 PP02 size, all 24 virtual poses, 24 temporal
+and 51-102 spatial Wan calls, then bounded training with a shortened warmup.
+Check the log for work and peak memory on **both** GPUs in geometry, Wan
+and training, and a successful training update. Stop on OOM, missing
+device activity or failed stages. This does not benchmark quality, guarantee
+later densification will fit or predict the full runtime. The trial is
+fresh-only in `pp02-02-05-wan-enhanced-smoke`; choose another `--output-root`
+to repeat. It cannot take `--frames`, `--resume` or a comparison mode.
+
+### Full run and recovery
+
+```bash
+"${pp02[@]}" --run
+# Only after interruption, with unchanged inputs, paths, mode and frame limit:
+"${pp02[@]}" --resume
+```
+
+The full run uses all frames and native 30,000-step training, writing
+`pp02-02-05-wan-enhanced/model/chkpnt30000.pth` under the results root.
+For the 114-frame capture, plan for 240 temporal and 342-684 spatial calls.
+Keep the complete capture, receipts, links and original recordings for native
+resume. Never edit `capture.json` or point a new job at an old scene.
+`--frames N` selects an explicit prefix of at least two frames and adds
+`-Nf` to the scene name; it does **not** bound training.
+
+For a separate comparison use `--run --mode real` (four real cameras only),
+`--run --mode consensus` (24 projected views, no generation), or
+`--run --mode wan` (temporal Wan only). Each mode uses a distinct
+`pp02-02-05-<mode>` scene. Repeat that `--mode` on `--resume`. `real` and
+`consensus` need only the 5.03 GB VGGT model. The launcher sets the profile
+and mode explicitly rather than inheriting ambient `SPARSECAM4D_*` tuning.
+
+Offline launcher tests: `python3 -m unittest discover -s tests -p 'test_pp02_enhanced.py' -v`.
+
 ## Get started
 
 ### Environment
