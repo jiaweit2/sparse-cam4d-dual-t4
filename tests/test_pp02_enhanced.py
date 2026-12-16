@@ -27,7 +27,7 @@ class PP02Test(unittest.TestCase):
         (self.source / "run.py").write_text("""
 import json, os, pathlib, sys
 names = ('SPARSECAM4D_GPU_PROFILE', 'SPARSECAM4D_CAMERA_PATH', 'SPARSECAM4D_VIRTUAL_SUPERVISION',
-         'SPARSECAM4D_MODEL_DIR', 'CUDA_VISIBLE_DEVICES', 'TORCH_CUDA_ARCH_LIST')
+         'SPARSECAM4D_MODEL_DIR', 'CUDA_VISIBLE_DEVICES', 'TORCH_CUDA_ARCH_LIST', 'MPLBACKEND')
 with (pathlib.Path(os.environ['TMPDIR']) / 'call.json').open('w') as f:
     json.dump([os.getcwd(), sys.argv[1:], [os.environ.get(k) for k in names]], f)
 """)
@@ -103,10 +103,14 @@ def required_assets(training_only, wan, lpips):
         for extra in (["--frames", "17"], ["--resume"], ["--check-input"], ["--mode", "wan"]):
             with self.subTest(extra=extra), self.assertRaises(SystemExit):
                 self.launch("--smoke", *extra)
-        _, args, env = self.launch("--smoke")
+        inline = "module://matplotlib_inline.backend_inline"
+        with patch.dict(os.environ, MPLBACKEND=inline):
+            _, args, env = self.launch("--smoke")
+            self.assertEqual(os.environ["MPLBACKEND"], inline)
         scene = self.work / "results/pp02-02-05-wan-enhanced-smoke"
         self.assertEqual(args, [str(self.videos), "--output", str(scene), "--smoke"])
-        self.assertEqual(env, ["dual-t4", "arc150", "wan-enhanced", str(self.base / "custom-models"), "3,5", "7.5"])
+        self.assertEqual(env, ["dual-t4", "arc150", "wan-enhanced", str(self.base / "custom-models"),
+                               "3,5", "7.5", "Agg"])
         scene.mkdir()
         with self.assertRaisesRegex(SystemExit, "overwrite"):
             self.launch("--smoke")

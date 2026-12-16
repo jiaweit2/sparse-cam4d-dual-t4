@@ -187,7 +187,7 @@ def run(args):
     cache = work / "cache"
     env.update(SPARSECAM4D_GPU_PROFILE="dual-t4", SPARSECAM4D_CAMERA_PATH="arc150",
                SPARSECAM4D_VIRTUAL_SUPERVISION=args.mode, SPARSECAM4D_MODEL_DIR=str(models),
-               TORCH_CUDA_ARCH_LIST="7.5", PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1",
+               TORCH_CUDA_ARCH_LIST="7.5", MPLBACKEND="Agg", PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1",
                XDG_CACHE_HOME=str(cache), UV_CACHE_DIR=str(cache / "uv"), PIP_CACHE_DIR=str(cache / "pip"),
                UV_PYTHON_INSTALL_DIR=str(cache / "python"), TMPDIR=str(work / "tmp"))
     if not args.check_input:
