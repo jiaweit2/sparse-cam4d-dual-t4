@@ -501,7 +501,9 @@ def readCamerasFromTransforms2(path, transformsfile, white_background, extension
         #! Get Depth Data
         depth=None
         if "depth_path" in frame:
-            depth_path = os.path.join(path, frame["depth_path"].replace(".npy", "_depth.npy"))
+            depth_path = os.path.join(path, frame["depth_path"])
+            if not depth_path.endswith("_depth.npy"):
+                depth_path = depth_path.replace(".npy", "_depth.npy")
         else:
             depth_path = os.path.join(path, "depth", frame["file_path"].replace(".png", "_depth.npy"))
         if os.path.isfile(depth_path):

@@ -16,8 +16,8 @@ This directory is the `preprocess/` module of the SparseCam4D project. It takes 
 ## 1. Clone & Submodule Setup
 
 ```bash
-git clone <this-repo>
-cd preprocess
+git clone https://github.com/jiaweit2/sparse-cam4d-dual-t4.git
+cd sparse-cam4d-dual-t4/preprocess
 git submodule update --init --recursive
 ```
 
@@ -50,6 +50,8 @@ The pipeline requires the following pretrained checkpoints. Download each to any
 ```bash
 # Other dependencies
 pip install -r requirements.txt
+# Bundled ViewCrafter, including the OpenCLIP API used by its image encoder
+pip install einops kornia pytorch-lightning 'transformers<5' 'open-clip-torch==2.20.0' 'av<14'
 
 # pytorch3d (required for ViewCrafter point cloud rendering)
 # Option A — conda (recommended if available for your CUDA version):
@@ -104,6 +106,22 @@ See `configs/balloon1.yaml` for a full example with all options.
 ---
 
 ## 4. Running the Pipeline
+
+From `preprocess/`, set the checkpoint paths in `configs/balloon1.yaml`. Use absolute paths for weights, a writable `output_root` and synchronized frames numbered from `0000` in `cam_root`. For training, the real frames must also be accessible at `<output_root>/images/`. Keep the sparse ViewCrafter checkpoint's 25-frame clips. Make the OpenCLIP ViT-H-14 `laion2b_s32b_b79k` weights available in cache if working offline.
+
+```bash
+# Two T4s, one scene
+CUDA_VISIBLE_DEVICES=0,1 python preprocess.py --config configs/balloon1.yaml --gpu_ids 0 1
+
+# Same T4 inference settings on a single card
+CUDA_VISIBLE_DEVICES=0 python preprocess.py --config configs/balloon1.yaml --gpu_ids 0
+```
+
+`--gpu_ids` selects logical indices within the visible devices and overrides `gpu_id` in the YAML. Start this as a fresh process before CUDA initialization. GPU 0 estimates calibration at timestamp 0000 once. The workers share that calibration and split whole timestamps, not cameras or frames within a clip. Both finish VGGT projection and release its weights before loading ViewCrafter. SfM, transform export and optional RoMa/depth stages stay on the primary process.
+
+T4 mode uses FP16 autocast, FP16 UNet linear/convolution weights and PyTorch spatial attention. It batches independent frames or pixel tracks inside transformer blocks without shortening temporal attention. Noise is seeded per timestamp so assignment to a different worker doesn't change the seed. Outputs need not be bit-identical to the original run. Allow host RAM for model loading and disk space for projected and synthesized frames across all timestamps.
+
+For the original single-device inference settings, omit `--gpu_ids` and set the config's `gpu_id` to the desired physical device (e.g. `0`):
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 python preprocess.py --config configs/balloon1.yaml

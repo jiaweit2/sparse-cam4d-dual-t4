@@ -88,7 +88,7 @@ class SharedCameraDataset(Dataset):
 
         return viewpoint_image, gt_alpha_mask
 
-def generate_dataloader(dataset, scene, gaussians, batch_size, train_target_time, test_target_time):
+def generate_dataloader(dataset, scene, gaussians, batch_size, train_target_time, test_target_time, workers=16):
     training_dataset = scene.getTrainCameras(target_time=train_target_time)
     testing_dataset = scene.getTestCameras(target_time=test_target_time)
     logger.info(f"Create Dataset with {len(training_dataset)} training data, {len(testing_dataset)} testing data")
@@ -113,7 +113,9 @@ def generate_dataloader(dataset, scene, gaussians, batch_size, train_target_time
         sampler = None
         logger.info(f"No Sampler inited")
     training_dataloader = DataLoader(training_dataset, batch_size=batch_size, collate_fn=lambda x: x, drop_last=True, sampler=sampler,
-                                     num_workers=16 if dataset.dataloader else 0, pin_memory=True, prefetch_factor=16 if dataset.dataloader else None)
+                                     num_workers=workers if dataset.dataloader else 0, pin_memory=True,
+                                     prefetch_factor=workers if dataset.dataloader else None,
+                                     persistent_workers=dataset.dataloader)
     logger.info(f"DataLoader create, len = {len(training_dataloader)}, batch size = {batch_size}")
 
     return training_dataset, testing_dataset, training_dataloader, sampler

@@ -120,7 +120,7 @@ if __name__ == '__main__':
     sfm_ts = np.array([sfm_ts_all[cam] for cam in sfm_ts_all])
 
     #* Load optimized pose from training stage
-    model_path = "/mnt/afs/afs/panweihong/panweihong/outputs/sparse4d_release_test/nvidia/balloon1"
+    model_path = args.model_path
     our_transforms_path = f"{model_path}/pose/pose_7000_final.json" # => 目标坐标系
     our_transforms = json.load(open(our_transforms_path, 'r'))
     our_Rs, our_ts, _ = parse_transforms(our_transforms)

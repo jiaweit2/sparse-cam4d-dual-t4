@@ -33,8 +33,9 @@ import trimesh
 def build_vggt_model(model_path: str, device: str = "cuda") -> VGGT:
     """Load VGGT model from checkpoint."""
     model = VGGT()
-    model_state_dict = torch.load(model_path, map_location=device)
+    model_state_dict = torch.load(model_path, map_location="cpu")
     model.load_state_dict(model_state_dict)
+    del model_state_dict
     model = model.to(device).eval()
     logger.info(f"Loaded VGGT model from {model_path}")
     return model
@@ -110,6 +111,7 @@ def _load_and_preprocess_images(filelists: list, device: str = "cuda"):
     return preprocessed, upsample
 
 
+@torch.no_grad()
 def run_vggt(
     workspace: str,
     filelist: list,
@@ -131,14 +133,13 @@ def run_vggt(
     imgs, upsample_images = _load_and_preprocess_images(filelist, device=device)
 
     # ── Predict ──────────────────────────────────────────────────────────────
-    dtype = torch.bfloat16 if torch.cuda.get_device_capability()[0] >= 8 else torch.float16
-    with torch.no_grad():
-        with torch.cuda.amp.autocast(dtype=dtype):
-            predictions = model(imgs)
+    dtype = torch.bfloat16 if torch.cuda.get_device_capability(device)[0] >= 8 else torch.float16
+    with torch.autocast("cuda", dtype=dtype):
+        predictions = model(imgs)
 
     # ── Extrinsics / Intrinsics ───────────────────────────────────────────────
     if known_extri_intri is None:
-        pose_enc = predictions["pose_enc"]
+        pose_enc = predictions["pose_enc"].float()
         extrinsic, intrinsic = pose_encoding_to_extri_intri(pose_enc, imgs.shape[-2:])
         known_extri_intri = {
             "extrinsic": extrinsic.tolist(),
@@ -183,17 +184,17 @@ def _interp_and_render(
         extrinsic, H, W, focals, pps, video_length, mode="vggt", viz_traj=False, save_dir=workspace
     )
 
-    # Render
-    render_setup = setup_renderer(camera_traj, image_size=(H, W))
-    renderer = render_setup["renderer"]
+    # PyTorch3D replicates the cloud once per camera; bound that working set.
     pcd_pts = [i.detach().reshape(-1, 3) for i in pts3d]
-    render_results, _ = render_pcd(pcd_pts, images, None, num_views, renderer, "cuda", nbv=False)
-
-    # Upsample to original resolution
     uh, uw = upsample_images[0].shape[:2]
-    render_results = F.interpolate(
-        render_results.permute(0, 3, 1, 2), size=(uh, uw), mode="bilinear", align_corners=False
-    ).permute(0, 2, 3, 1)
+    render_results = torch.empty((num_views, uh, uw, 3), dtype=torch.float32, device="cpu")
+    for start in range(0, num_views, 4):
+        end = min(start + 4, num_views)
+        renderer = setup_renderer(camera_traj[start:end], image_size=(H, W))["renderer"]
+        frames, _ = render_pcd(pcd_pts, images, None, end - start, renderer, images.device, nbv=False)
+        render_results[start:end].copy_(F.interpolate(
+            frames.permute(0, 3, 1, 2), size=(uh, uw), mode="bilinear", align_corners=False
+        ).permute(0, 2, 3, 1))
 
     # Replace anchor frames with original images
     for i in range(len(images)):

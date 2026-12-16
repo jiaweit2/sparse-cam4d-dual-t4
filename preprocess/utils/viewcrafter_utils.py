@@ -32,6 +32,7 @@ def build_viewcrafter_model(
     ckpt_path: str = None,
     config_path: str = None,
     device: str = "cuda:0",
+    t4_mode: bool = False,
 ) -> ViewCrafter:
     """Instantiate ViewCrafter model (no save_dir yet; set per-workspace via set_save_dir)."""
     model = ViewCrafter(
@@ -40,6 +41,7 @@ def build_viewcrafter_model(
         ckpt_path=ckpt_path,
         config_path=config_path,
         device=device,
+        t4_mode=t4_mode,
     )
     logger.info("ViewCrafter model loaded")
     return model
@@ -75,39 +77,34 @@ def run_viewcrafter(
     render_files = sorted(
         f for f in os.listdir(os.path.join(workspace, pts_render_dir)) if f.endswith(".png")
     )
-    render_results = []
-    for fname in render_files:
-        img = TF.to_tensor(
-            Image.open(os.path.join(workspace, pts_render_dir, fname)).convert("RGB")
-        )
-        render_results.append(img)
-    render_results = (
-        torch.stack(render_results, dim=0).float().cuda().permute(0, 2, 3, 1)
-    )  # (T, H, W, C)
-
     if img_ori is None:
         # One anchor per train cam: 0, video_length-1, 2*(video_length-1), ...
         n_clips = (len(render_files) - 1) // (video_length - 1)
         img_ori = list(range(n_clips + 1))
 
+    expected = (len(img_ori) - 1) * (video_length - 1) + 1
+    if len(render_files) != expected:
+        raise ValueError(f"Expected {expected} projected frames at {workspace}, got {len(render_files)}")
     logger.info(f"[ViewCrafter] Generating {len(img_ori)-1} clips at {workspace}")
 
-    diffusion_results = []
+    diffusion_results = None
     for i in range(len(img_ori) - 1):
         logger.info(f"[ViewCrafter] Clip {i+1}/{len(img_ori)-1}")
         start = i * (video_length - 1)
         end = start + video_length
-        clip = viewcrafter_model.run(render_results[start:end], save=False)
-        if i == 0:
-            diffusion_results.append(clip)
-        else:
-            diffusion_results.append(clip[1:])  # skip duplicate anchor frame
-
-    diffusion_results = torch.cat(diffusion_results, dim=0)  # (total_frames, H, W, C)
-
-    # Replace anchor frames with original rendered images
-    for i in range(len(img_ori)):
-        diffusion_results[i * (video_length - 1)] = render_results[i * (video_length - 1)]
+        frames = []
+        for fname in render_files[start:end]:
+            with Image.open(os.path.join(workspace, pts_render_dir, fname)) as image:
+                frames.append(TF.to_tensor(image.convert("RGB")))
+        renderings = torch.stack(frames).permute(0, 2, 3, 1)
+        del frames
+        if diffusion_results is None:
+            diffusion_results = renderings.new_empty((expected, *renderings.shape[1:]))
+        clip = viewcrafter_model.run(renderings.to(viewcrafter_model.device), save=False)
+        diffusion_results[start:end].copy_(clip)
+        diffusion_results[start] = renderings[0]
+        diffusion_results[end - 1] = renderings[-1]
+        del clip, renderings
 
     save_render(diffusion_results, os.path.join(workspace, diffusion_dir))
     save_video(diffusion_results, os.path.join(workspace, "diffusion_vc.mp4"))

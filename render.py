@@ -45,6 +45,7 @@ def render_sets(dataset, pipe, load_iteration, skip_train, skip_test,
         checkpoint = os.path.join(dataset.model_path, f"chkpnt{load_iteration}.pth")
         (model_params, first_iter) = torch.load(checkpoint)
         gaussians.restore(model_params, None, scene.getTrainDifferentiableCameras())
+        del model_params  # Release training-only Adam state before rendering.
         logger.info(f"Loaded trained model from {dataset.model_path} at iteration {first_iter}")
 
         bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]

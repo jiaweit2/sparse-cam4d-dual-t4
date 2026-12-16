@@ -57,6 +57,8 @@ class CrossAttention(nn.Module):
         self.to_out = nn.Sequential(nn.Linear(inner_dim, query_dim), nn.Dropout(dropout))
         
         self.relative_position = relative_position
+        self.spatial = not relative_position and temporal_length is None
+        self.use_sdpa = False
         if self.relative_position:
             assert(temporal_length is not None)
             self.relative_position_k = RelativePosition(num_units=dim_head, max_relative_position=temporal_length)
@@ -171,8 +173,14 @@ class CrossAttention(nn.Module):
             .contiguous(),
             (q, k, v),
         )
-        # actually compute the attention, what we cannot get enough of
-        out = xformers.ops.memory_efficient_attention(q, k, v, attn_bias=None, op=None)
+        def attend(q, k, v):
+            if not self.use_sdpa:
+                return xformers.ops.memory_efficient_attention(q, k, v, attn_bias=None, op=None)
+            # Four dimensions let PyTorch dispatch to memory-efficient attention on SM75.
+            q, k, v = (t.view(b, self.heads, -1, self.dim_head) for t in (q, k, v))
+            return F.scaled_dot_product_attention(q, k, v).flatten(0, 1)
+
+        out = attend(q, k, v)
         
         ## for image cross-attention
         if k_ip is not None:
@@ -184,7 +192,7 @@ class CrossAttention(nn.Module):
                 .contiguous(),
                 (k_ip, v_ip),
             )
-            out_ip = xformers.ops.memory_efficient_attention(q, k_ip, v_ip, attn_bias=None, op=None)
+            out_ip = attend(q, k_ip, v_ip)
             out_ip = (
                 out_ip.unsqueeze(0)
                 .reshape(b, self.heads, out.shape[1], self.dim_head)
@@ -226,9 +234,21 @@ class BasicTransformerBlock(nn.Module):
         self.norm2 = nn.LayerNorm(dim)
         self.norm3 = nn.LayerNorm(dim)
         self.checkpoint = checkpoint
+        self.batch_token_limit = None
 
 
     def forward(self, x, context=None, mask=None, **kwargs):
+        if self.batch_token_limit and not torch.is_grad_enabled():
+            # The leading axis is independent frames (spatial) or pixels
+            # (temporal). Never truncate the sequence attended by a query.
+            step = max(1, self.batch_token_limit // x.shape[1])
+            if step < len(x):
+                chunks = []
+                for start in range(0, len(x), step):
+                    rows = slice(start, start + step)
+                    chunks.append(self._forward(x[rows], None if context is None else context[rows],
+                                                None if mask is None else mask[rows]))
+                return torch.cat(chunks)
         ## implementation tricks: because checkpointing doesn't support non-tensor (e.g. None or scalar) arguments
         input_tuple = (x,)      ## should not be (x), otherwise *input_tuple will decouple x into multiple arguments
         if context is not None:

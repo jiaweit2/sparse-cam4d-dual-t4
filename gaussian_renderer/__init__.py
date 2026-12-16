@@ -16,6 +16,7 @@ from .diff_gaussian_rasterization import GaussianRasterizationSettings, Gaussian
 from scene.gaussian_model import GaussianModel
 from scene.mix_gaussian_model import MixGaussianModel
 from utils.sh_utils import eval_sh, eval_shfs_4d
+from utils.dual_training import deform_in_chunks, native_sh_features
 from loguru import logger
 
 def proj_uv(xyz, cam):
@@ -325,9 +326,6 @@ def differentiable_render_with_hexplane(
         rotations = pc._rotation
 
         distort_dx, distort_ds, distort_dr, distort_do = None, None, None, None
-        ratio_mean = ratio_scale = None
-
-
         distortion = None
         for distortion_meta, distortion in zip(pc._distortion_meta, pc._distortion_list):
             if viewpoint_camera.timestamp >= distortion_meta["start"] and viewpoint_camera.timestamp < distortion_meta["end"]:
@@ -341,14 +339,14 @@ def differentiable_render_with_hexplane(
 
                 if torch.isnan(means3D).any():
                     logger.warning(f"{viewpoint_camera.image_name}: inputs pts coord {means3D.shape} has {torch.isnan(means3D).any(dim=1).sum()} nan")
-                distort_time = torch.tensor(viewpoint_camera.distort_time * pc.frame_ratio).to(means3D.device).repeat(means3D.shape[0],1)
+                distort_time = (viewpoint_camera.distort_time * pc.frame_ratio).to(means3D.device).expand(means3D.shape[0], -1)
                 assert distort_time.max().item() < 1.0, distort_time.max().item()
-                means3D, scales, rotations, opacity, shs_final, distort_dx, distort_ds, distort_dr, distort_do, distort_dshs = distortion(
-                    means3D, scales, rotations, opacity, shs, distort_time)
-                if distort_dx is not None:
-                    ratio_mean = distort_dx / (means3D - distort_dx)
-                if distort_ds is not None:
-                    ratio_scale = distort_ds / (scales - distort_ds)
+                chunk_size = getattr(pipe, "deformation_chunk", 0)
+                if chunk_size and torch.is_grad_enabled():
+                    outputs = deform_in_chunks(distortion, means3D, scales, rotations, opacity, distort_time, chunk_size)
+                else:
+                    outputs = distortion(means3D, scales, rotations, opacity, shs, distort_time)
+                means3D, scales, rotations, opacity, _, distort_dx, distort_ds, distort_dr, distort_do, _ = outputs
         if time_logger is not None:
             time_logger.update(f"{batch_idx} - Render: distortion")
 
@@ -384,7 +382,7 @@ def differentiable_render_with_hexplane(
                 sh2rgb = eval_shfs_4d(pc.active_sh_degree, pc.active_sh_degree_t, shs_view, dir_pp_normalized, dir_t, pc.time_duration[1] - pc.time_duration[0])
             colors_precomp = torch.clamp_min(sh2rgb + 0.5, 0.0)
         else:
-            shs = pc.get_features
+            shs = native_sh_features(pc)
             if pc.gaussian_dim == 4 and ts is None:
                 ts = pc.get_t
     else:

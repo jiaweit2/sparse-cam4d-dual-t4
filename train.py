@@ -12,6 +12,7 @@
 import os
 import random
 from copy import deepcopy
+from concurrent.futures import ThreadPoolExecutor
 import torch
 from torch import nn
 from utils.loss_utils import l1_loss, ssim, PerceptualLoss, l2_loss
@@ -30,6 +31,7 @@ import numpy as np
 from omegaconf import OmegaConf
 from omegaconf.dictconfig import DictConfig
 from utils.data_utils import generate_dataloader
+from utils.dual_training import DualTraining, ViewResult, add_batch_stats, backward_loss, restore_training_state, training_state
 from utils.log_utils import TimeLogger
 import json
 import torchvision
@@ -95,7 +97,7 @@ def save_pose(path, train_differentiable_cameras, transformsfile):
 
 def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint, resume_training, debug_from,
              gaussian_dim, time_duration, num_pts, num_pts_ratio, rot_4d, force_sh_3d, batch_size,
-             target_cam, target_ts_train, target_ts_test, hyper):
+             target_cam, target_ts_train, target_ts_test, hyper, view_pool=None):
 
     #! Time Duration Normalization
     time_duration = [time_duration[0] / dataset.frame_ratio,  time_duration[1] / dataset.frame_ratio]
@@ -109,40 +111,41 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     #! Initialize Scene
     min_timestep = 1.0/dataset.Ntime/dataset.frame_ratio
     scene = Scene(dataset, num_pts=num_pts, num_pts_ratio=num_pts_ratio, time_duration=time_duration, target_cam=target_cam,
-                  target_time_train=[ts*min_timestep for ts in target_ts_train], target_time_test=[ts*min_timestep for ts in target_ts_test])
+                  target_time_train=[ts*min_timestep for ts in target_ts_train], target_time_test=[ts*min_timestep for ts in target_ts_test],
+                  cached_dataset=view_pool is None)
     #! Initialize 4D-Gaussians with Distortion Fields
     gaussians = MixGaussianModel(dataset.sh_degree, gaussian_dim=gaussian_dim, time_duration=time_duration, rot_4d=rot_4d, force_sh_3d=force_sh_3d,
                                  sh_degree_t=2 if pipe.eval_shfs_4d else 0, distortion_args=hyper, frame_ratio=dataset.frame_ratio, Ntime=dataset.Ntime)
-    if hyper.train_distortion:
-        gaussians.setup_distortion_fields(target_ts_train, piece_length=50)
-    logger.info(f"Initialize {len(gaussians._distortion_list)} distortion fields.")
-    #! initial gaussians from ply
-    gaussians.create_from_pcd(scene.scene_info.point_cloud, scene.cameras_extent)
-    gaussians.training_setup(opt, scene.getTrainDifferentiableCameras())
-    #! set hexplane grid resolution
-    xyz_max = gaussians._xyz.detach().cpu().numpy().max(axis=0)
-    xyz_min = gaussians._xyz.detach().cpu().numpy().min(axis=0)
-    expand_ratio = 2.0
-    center = (xyz_max + xyz_min) / 2.0
-    half_diag = (xyz_max - xyz_min) / 2.0
-    expanded_half_diag = half_diag * expand_ratio   # expand aabb diag
-    xyz_min = center - expanded_half_diag
-    xyz_max = center + expanded_half_diag
-    for distortion in gaussians._distortion_list:
-        distortion.deformation_net.set_aabb(xyz_max,xyz_min)
-        distortion.deformation_net.set_max_delta(
-            max_dx = torch.tensor(scene.cameras_extent),
-            max_ds = torch.tensor(scene.cameras_extent),
-            max_dr = torch.tensor(1.0)
-        )
-
-    #! resume training from checkpoint
+    training_differentiable_cams = scene.getTrainDifferentiableCameras()
+    resume_state = None
     if checkpoint:
         assert os.path.exists(checkpoint), f"Checkpoint file {checkpoint} does not exist"
         (model_params, first_iter) = torch.load(checkpoint)
-        gaussians.restore(model_params, opt, scene.getTrainDifferentiableCameras(), iteration=first_iter, resume_training=resume_training)
+        resume_state = gaussians.restore(model_params, opt, training_differentiable_cams,
+                                         iteration=first_iter, resume_training=resume_training)
+        del model_params
         logger.info(f"Loaded trained model from {checkpoint} at iteration {first_iter}")
         torch.cuda.empty_cache()
+    else:
+        if hyper.train_distortion:
+            gaussians.setup_distortion_fields(target_ts_train, piece_length=50)
+        logger.info(f"Initialize {len(gaussians._distortion_list)} distortion fields.")
+        gaussians.create_from_pcd(scene.scene_info.point_cloud, scene.cameras_extent)
+        xyz_max = gaussians._xyz.detach().cpu().numpy().max(axis=0)
+        xyz_min = gaussians._xyz.detach().cpu().numpy().min(axis=0)
+        center = (xyz_max + xyz_min) / 2.0
+        expanded_half_diag = xyz_max - xyz_min
+        for distortion in gaussians._distortion_list:
+            distortion.deformation_net.set_aabb(center + expanded_half_diag, center - expanded_half_diag)
+        gaussians.training_setup(opt, training_differentiable_cams)
+
+    # The original scene bounds are in the field state dict; the limits aren't.
+    for distortion in gaussians._distortion_list:
+        distortion.deformation_net.set_max_delta(
+            max_dx=torch.tensor(scene.cameras_extent),
+            max_ds=torch.tensor(scene.cameras_extent),
+            max_dr=torch.tensor(1.0)
+        )
 
     #! set background color
     bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
@@ -171,19 +174,24 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     logger.info(f"Training from {first_iter} iteration")
 
     if pipe.env_map_res:
-        env_map = nn.Parameter(torch.zeros((3,pipe.env_map_res, pipe.env_map_res),dtype=torch.float, device="cuda").requires_grad_(True))
+        env_map = gaussians.env_map if checkpoint else nn.Parameter(background.new_zeros((3, pipe.env_map_res, pipe.env_map_res)))
         env_map_optimizer = torch.optim.Adam([env_map], lr=opt.feature_lr, eps=1e-15)
     else:
         env_map = None
+        env_map_optimizer = None
     gaussians.env_map = env_map
 
     training_dataset, testing_dataset, training_dataloader, sampler = generate_dataloader(
         dataset, scene, gaussians, batch_size,
-        train_target_time=[ts*min_timestep for ts in target_ts_train], test_target_time=[ts*min_timestep for ts in target_ts_test])
+        train_target_time=[ts*min_timestep for ts in target_ts_train], test_target_time=[ts*min_timestep for ts in target_ts_test],
+        workers=2 if view_pool is not None else 16)
+    if not len(training_dataloader):
+        raise ValueError("Training dataset has no complete batch")
 
     #! Init Loss Function and Loss Weight
     logger.info(f"Init Perceptual Loss with {dataset.lpips_net}")
-    perceptual_loss = PerceptualLoss(dataset.lpips_net, device=f'cuda:0', spatial=dataset.lpips_spatial)
+    perceptual_loss = PerceptualLoss(dataset.lpips_net, device=background.device, spatial=dataset.lpips_spatial)
+    perceptual_loss.requires_grad_(False)
     flow_l1_weight = get_expon_lr_func(opt.flow_l1_weight_init, opt.flow_l1_weight_final, max_steps=opt.iterations)     # initialized but not used
     depth_l1_weight = get_expon_lr_func(opt.depth_l1_weight_init, opt.depth_l1_weight_final, max_steps=opt.iterations)  # initialized but not used
     if dataset.lpips_decay: # disabled by default setting
@@ -193,18 +201,32 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         logger.info(f"Enable Llpips Weights Decay")
 
     #! Setup Pose Optimization
-    training_differentiable_cams = scene.getTrainDifferentiableCameras()
     pose_path = os.path.join(scene.model_path, 'pose')
     os.makedirs(pose_path, exist_ok=True)
     save_pose(os.path.join(pose_path, 'pose_org.json'), training_differentiable_cams,
                 os.path.join(dataset.source_path, dataset.transforms_file))
+    if resume_state is not None:
+        restore_training_state(resume_state, training_differentiable_cams, env_map_optimizer)
+        del resume_state
 
-    #! Freeze Distortion Fields from the beginning
-    for distortion in gaussians._distortion_list:
-        distortion.requires_grad_(False)
-    logger.info(f"Freeze total {len(gaussians._distortion_list)} Distortion Fields")
+    def save_checkpoint(iteration):
+        scene.save(gaussians, iteration, training_state(training_differentiable_cams, env_map_optimizer))
 
-    epoch = 0
+    # Restore the current optimization phase even when resuming between switches.
+    gaussians.set_distortion_trainable(
+        first_iter > hyper.distortion_optim_from_iter and
+        (opt.densify_until_iter < 0 or first_iter < opt.densify_until_iter))
+    for camera in training_differentiable_cams.cameras.values():
+        camera.requires_grad_(opt.lambda_pose > 0 and opt.cam_optim_from_iter < first_iter <= opt.cam_optim_until_iter)
+
+    dual = None
+    if view_pool is not None:
+        dual = DualTraining(view_pool, gaussians, training_differentiable_cams,
+                            background, perceptual_loss, torch.device("cuda:1"),
+                            native_sh=not pipe.convert_SHs_python)
+        logger.info(f"Splitting each batch of {batch_size} views across cuda:0 and cuda:1; cuda:0 owns Adam")
+
+    epoch, skip_batches = divmod(first_iter - 1, len(training_dataloader))
     iteration = first_iter
     #! Training Loop
     while iteration < opt.iterations + 1:
@@ -212,7 +234,10 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             sampler.set_epoch(epoch)
         epoch += 1
 
-        for batch_data in training_dataloader:
+        for batch_number, batch_data in enumerate(training_dataloader):
+            if batch_number < skip_batches:
+                continue
+            skip_batches = 0
             #! Pose Optimization Switcher
             if iteration == opt.cam_optim_from_iter+1:
                 if opt.lambda_pose > 0:
@@ -228,12 +253,10 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
             #! Distortion Fields Optimization Switcher
             if iteration == hyper.distortion_optim_from_iter + 1:
-                for distortion in gaussians._distortion_list:
-                    distortion.requires_grad_(True)
+                gaussians.set_distortion_trainable(True)
                 logger.info(f"Update total {len(gaussians._distortion_list)} Distortion Fields")
             elif iteration == opt.densify_until_iter:
-                for distortion in gaussians._distortion_list:
-                    distortion.requires_grad_(False)
+                gaussians.set_distortion_trainable(False)
                 logger.info(f"Freeze total {len(gaussians._distortion_list)} Distortion Fields")
 
             iter_start.record()
@@ -243,27 +266,26 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     tb_writer.add_scalar(f"lr/{key}", value, iteration)
 
             #! Every 1000 its we increase the levels of SH up to a maximum degree
-            if iteration % opt.sh_increase_interval == 0:
+            if iteration % opt.sh_increase_interval == 0 and not (checkpoint and iteration == first_iter):
                 gaussians.oneupSHdegree()
 
             #! Debug Mode Switcher
             if (iteration - 1) == debug_from:
                 pipe.debug = True
 
-            #! Init Batch Variables
-            batch_point_grad = []
-            batch_visibility_filter = []
-            batch_radii = []
-            batch_t_grad = []
+            densifying = (
+                (opt.densify_until_iter < 0 or iteration < opt.densify_until_iter)
+                and (opt.densify_until_num_points < 0 or gaussians.get_xyz.shape[0] < opt.densify_until_num_points)
+            )
 
             time_logger.update('before_batch_iter')
-            for batch_idx in range(batch_size):
+            def backward_view(batch_idx, sample, gaussians, cameras, background, perceptual_loss):
                 #! Load Data
-                gt_image, viewpoint_cam, alpha_mask = batch_data[batch_idx]
-                gt_image = gt_image.cuda()
-                viewpoint_cam = viewpoint_cam.cuda()
-                alpha_mask = alpha_mask.cuda()
-                differentiable_cam = training_differentiable_cams.get_camera(viewpoint_cam.camera_id)
+                gt_image, viewpoint_cam, alpha_mask = sample
+                gt_image = gt_image.to(background.device, non_blocking=True)
+                viewpoint_cam = viewpoint_cam.cuda(background.device)
+                alpha_mask = alpha_mask.to(background.device, non_blocking=True)
+                differentiable_cam = cameras.get_camera(viewpoint_cam.camera_id)
                 time_logger.update(f"{batch_idx} - load data")
 
                 #! Render with Distortion Fields
@@ -273,8 +295,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     time_logger=time_logger, batch_idx=batch_idx
                 )
                 #! Get Render Results
-                image, viewspace_point_tensor, visibility_filter, radii = \
-                    render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
+                image, viewspace_point_tensor, radii = \
+                    render_pkg["render"], render_pkg["viewspace_points"], render_pkg["radii"]
                 time_logger.update(f"{batch_idx} - render")
 
                 #! Init Loss
@@ -296,7 +318,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     else:
                         Ll1 = (1.0 - opt.lambda_dssim) * l1_loss(image, gt_image, mask=alpha_mask) # (3, h, w)
                         Lssim = opt.lambda_dssim * (1.0 - ssim(image, gt_image, mask=alpha_mask))
-                loss += Ll1 + Lssim + Llpips
+                rgb_loss = Ll1 + Lssim + Llpips
+                loss += rgb_loss
                 time_logger.update(f"{batch_idx} - rgb loss")
 
                 #* Distortion Field Loss *#
@@ -331,8 +354,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 #* depth loss
                 Ldepth = torch.tensor(0.0).cuda()
                 if iteration > opt.densify_from_iter and opt.lambda_depth > 0 and viewpoint_cam.depth is not None:
-                    gt_depth = viewpoint_cam.depth.cuda().squeeze()
-                    depth = render_pkg["depth"].cuda().cuda().squeeze()
+                    gt_depth = viewpoint_cam.depth.squeeze()
+                    depth = render_pkg["depth"].squeeze()
                     depth_mask = torch.logical_and(depth > 1e-10, gt_depth > 1e-10)
                     gt_depth = 1.0 / (gt_depth + 1e-6)
                     depth = 1.0 / (depth + 1e-6)
@@ -376,44 +399,30 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 loss += Llifespan
                 time_logger.update(f"{batch_idx} - lifespan loss")
 
-                #! Draw Grad from Real Image Only (for densification)
-                if viewpoint_cam.is_true_image:
-                    loss_real = (Ll1+Lssim+Llpips) / batch_size
-                    viewspace_point_tensor_grad, t_grad = torch.autograd.grad(loss_real, [viewspace_point_tensor, gaussians._t], retain_graph=True)
-                    batch_point_grad.append(torch.norm(viewspace_point_tensor_grad[:,:2], dim=-1))
-                    batch_radii.append(radii)
-                    batch_visibility_filter.append(visibility_filter)
-                    if gaussians.gaussian_dim == 4 and t_grad is not None:
-                        batch_t_grad.append(t_grad[:, 0].detach())
-                time_logger.update(f"{batch_idx} - autograd")
-
-                #! Batched Loss Backward
-                loss = loss / batch_size
-                loss.backward()
-
+                loss, stats = backward_loss(
+                    gaussians, loss, rgb_loss if viewpoint_cam.is_true_image else None,
+                    viewspace_point_tensor, radii, batch_size, densifying,
+                )
                 time_logger.update(f"{batch_idx} - loss backward")
+                # The original logger reports the last sample. Don't retain graphs or images.
+                metrics = None
+                if batch_idx == batch_size - 1:
+                    metrics = tuple(x.detach() for x in (loss, Ll1, Lssim, Llpips, Lhexplane, tv_loss, Lpose, Ldepth))
+                    metrics += (psnr(image.detach(), gt_image).mean().double(),)
+                return ViewResult(stats, metrics, render_pkg["visibility_filter"])
 
-            #! Batched Grad Calculation
-            if batch_size > 1 and len(batch_visibility_filter):
-                visibility_count = torch.stack(batch_visibility_filter,1).sum(1)
-                visibility_filter = visibility_count > 0
-                radii = torch.stack(batch_radii,1).max(1)[0]
-
-                batch_viewspace_point_grad = torch.stack(batch_point_grad,1).sum(1)
-                batch_viewspace_point_grad[visibility_filter] = batch_viewspace_point_grad[visibility_filter] * batch_size / visibility_count[visibility_filter]
-                batch_viewspace_point_grad = batch_viewspace_point_grad.unsqueeze(1)
-
-                if gaussians.gaussian_dim == 4:
-                    #! Draw Grad from Real Image Only (for densification)
-                    batch_t_grad = torch.stack(batch_t_grad, 1).sum(1)  # (N,)
-                    batch_t_grad[visibility_filter] = batch_t_grad[visibility_filter] * batch_size / visibility_count[visibility_filter]
-                    batch_t_grad = batch_t_grad.unsqueeze(1)
+            if dual is not None:
+                results = dual.backward(backward_view, batch_data)
             else:
-                if gaussians.gaussian_dim == 4:
-                    batch_t_grad = gaussians._t.grad.clone().detach()
+                results = [backward_view(i, sample, gaussians, training_differentiable_cams, background, perceptual_loss)
+                           for i, sample in enumerate(batch_data)]
+            loss, Ll1, Lssim, Llpips, Lhexplane, tv_loss, Lpose, Ldepth, psnr_for_log = results[-1].metrics
+            stats = [result.stats for result in results if result.stats is not None]
+            del results
             time_logger.update(f"Batch Grad")
 
             iter_end.record()
+            iter_end.synchronize()
 
             #! Setup loss dictionary
             loss_dict = {
@@ -428,7 +437,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
             with torch.no_grad():
                 #! Calculate EMA Losses
-                psnr_for_log = psnr(image, gt_image).mean().double()
                 # Progress bar
                 ema_loss_for_log = 0.4 * loss.item() + 0.6 * ema_loss_for_log
                 ema_l1loss_for_log = 0.4 * Ll1.item() + 0.6 * ema_l1loss_for_log
@@ -460,7 +468,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 #! Save
                 if (iteration in saving_iterations) or (iteration == opt.cam_optim_until_iter):
                     logger.info(f"[ITER {iteration}] Saving Gaussians")
-                    scene.save(gaussians, iteration)
+                    if iteration != opt.iterations:
+                        save_checkpoint(iteration)
                     if (iteration in saving_iterations and iteration < opt.cam_optim_until_iter):
                         save_pose(os.path.join(pose_path, f'pose_{iteration}.json'), training_differentiable_cams,
                                     os.path.join(dataset.source_path, dataset.transforms_file))
@@ -469,16 +478,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                                     os.path.join(dataset.source_path, dataset.transforms_file))
                 time_logger.update(f"Save")
                 #! Densification
-                if (opt.densify_until_iter < 0 or iteration < opt.densify_until_iter) and (opt.densify_until_num_points < 0 or gaussians.get_xyz.shape[0] < opt.densify_until_num_points):
-                    # if (opt.densify_until_num_points < 0 or gaussians.get_xyz.shape[0] < opt.densify_until_num_points):
-                    # Keep track of max radii in image-space for pruning
-                    gaussians.max_radii2D[visibility_filter] = torch.max(gaussians.max_radii2D[visibility_filter], radii[visibility_filter])
-                    if batch_size == 1:
-                        gaussians.add_densification_stats(viewspace_point_tensor, visibility_filter, batch_t_grad if gaussians.gaussian_dim == 4 else None)
-                    else:
-                        #! Draw Grad from Real Image Only
-                        if len(batch_visibility_filter):
-                            gaussians.add_densification_stats_grad(batch_viewspace_point_grad, visibility_filter, batch_t_grad if gaussians.gaussian_dim == 4 else None, denom=len(batch_visibility_filter))
+                if densifying:
+                    add_batch_stats(gaussians, stats, batch_size)
+                    del stats
 
                     if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
                         size_threshold = 20 if iteration > opt.opacity_reset_interval else None
@@ -501,6 +503,11 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             #! Efficiency Analysis
             if iteration % 500 == 0:
                 time_logger.show()
+                for index in range(2 if dual is not None else 1):
+                    free, total = torch.cuda.mem_get_info(index)
+                    peak = torch.cuda.max_memory_allocated(index)
+                    logger.info(f"cuda:{index} peak allocated {peak/2**30:.2f} GiB, free {free/2**30:.2f}/{total/2**30:.2f} GiB")
+                    torch.cuda.reset_peak_memory_stats(index)
             time_logger.reset()
 
             #! update iteration
@@ -509,7 +516,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 break
 
     logger.info(f"[ITER {opt.iterations}] Saving Gaussians")
-    scene.save(gaussians, opt.iterations)
+    save_checkpoint(opt.iterations)
     if tb_writer:
         tb_writer.close()
 
@@ -634,7 +641,7 @@ def training_report(tb_writer, iteration, loss, l1_loss, elapsed, testing_iterat
                 elif config['name'] == 'train':
                     psnr_train_iter = psnr_test.item()
 
-    torch.cuda.empty_cache()
+        torch.cuda.empty_cache()
     return psnr_test_iter, psnr_train_iter
 
 def setup_seed(seed):
@@ -685,6 +692,10 @@ if __name__ == "__main__":
                         help="Force 3D spherical harmonics even in 4D mode (disables temporal SH).")
     parser.add_argument("--batch_size", type=int, default=None,
                         help="Number of views rendered per gradient step. Gradients are averaged across the batch.")
+    parser.add_argument("--train_gpus", type=int, choices=(1, 2), default=1,
+                        help="Split one scene's global view batch across this many visible GPUs.")
+    parser.add_argument("--deformation_chunk", type=int, default=None,
+                        help="Checkpoint HexPlane in chunks of this many points (0 disables; dual default 65536).")
     parser.add_argument("--seed", type=int, default=6666,
                         help="Random seed for reproducibility.")
     parser.add_argument("--target_cam", nargs="+", type=str, default=[],
@@ -727,6 +738,14 @@ if __name__ == "__main__":
         if getattr(args, _k) is None:
             setattr(args, _k, _v)
 
+    if args.train_gpus not in (1, 2) or torch.cuda.device_count() < args.train_gpus:
+        parser.error("--train_gpus requires the requested number of visible CUDA devices (1 or 2)")
+    if args.batch_size < args.train_gpus:
+        parser.error("Set batch_size in the training YAML to at least --train_gpus")
+    if args.deformation_chunk is None:
+        args.deformation_chunk = 65536 if args.train_gpus == 2 else 0
+    if args.deformation_chunk < 0:
+        parser.error("--deformation_chunk must be nonnegative")
     setup_seed(args.seed)
 
     logger.info("Optimizing " + args.model_path)
@@ -740,17 +759,20 @@ if __name__ == "__main__":
     interrupted_by_keyboard = False
     try:
         logger.info("Training started.")
-        training(lp.extract(args), op.extract(args), pp.extract(args), args.test_iterations, args.save_iterations, args.start_checkpoint, args.resume_training, args.debug_from,
-                args.gaussian_dim, args.time_duration, args.num_pts, args.num_pts_ratio, args.rot_4d, args.force_sh_3d, args.batch_size,
-                args.target_cam, args.target_ts_train, args.target_ts_test, hyper=hp.extract(args))
+        pipe = pp.extract(args)
+        pipe.deformation_chunk = args.deformation_chunk
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            training(lp.extract(args), op.extract(args), pipe, args.test_iterations, args.save_iterations, args.start_checkpoint, args.resume_training, args.debug_from,
+                    args.gaussian_dim, args.time_duration, args.num_pts, args.num_pts_ratio, args.rot_4d, args.force_sh_3d, args.batch_size,
+                    args.target_cam, args.target_ts_train, args.target_ts_test, hyper=hp.extract(args),
+                    view_pool=pool if args.train_gpus == 2 else None)
     except KeyboardInterrupt:
         interrupted_by_keyboard = True
         logger.warning("Program interrupted by user (Ctrl+C).")
-
+    else:
+        logger.info("Training complete; log file retained.")
     finally:
         if interrupted_by_keyboard:
             if os.path.exists(log_filename):
                 logger.info(f"Deleting log file {log_filename} due to user interrupt.")
                 os.remove(log_filename)
-        else:
-            logger.info("Training complete; log file retained.")

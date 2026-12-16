@@ -18,19 +18,29 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+from parallel_views import generate_views, resolve_devices, view_jobs
+
 
 def _setup_gpu(gpu_id: int) -> None:
     os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
 
 
-def preprocess(config_file: str) -> None:
+def preprocess(config_file: str, gpu_ids=None) -> None:
     """Run the full SparseCam4D preprocessing pipeline.
 
     Args:
         config_file: path to a YAML config file (see configs/balloon1.yaml for reference).
+        gpu_ids: optional logical GPU indices within CUDA_VISIBLE_DEVICES.
     """
     cfg = OmegaConf.load(config_file)
-    _setup_gpu(cfg.get("gpu_id", 0))
+    devices = [] if gpu_ids is None else resolve_devices(gpu_ids, os.environ.get("CUDA_VISIBLE_DEVICES"))
+    if devices:
+        _setup_gpu(devices[0])
+        cfg.device = "cuda:0"
+        logger.info(f"Preprocessing on CUDA devices {devices}")
+    else:
+        _setup_gpu(cfg.get("gpu_id", 0))
+        cfg.device = cfg.get("device", "cuda")
 
     # ── Resolve paths ─────────────────────────────────────────────────────────
     here = os.path.dirname(os.path.abspath(__file__))
@@ -59,51 +69,8 @@ def preprocess(config_file: str) -> None:
     # ── Stage 2: Pseudo-view generation ───────────────────────────────────────
     if cfg.get("run_pseudo_views", True):
         logger.info("=== Stage 2: VGGT + ViewCrafter pseudo-view generation ===")
-        from utils.vggt_utils import build_vggt_model, run_vggt
-        from utils.viewcrafter_utils import build_viewcrafter_model, run_viewcrafter
-
-        recon_model = build_vggt_model(cfg.vggt_model_path, device=device)
-        vc_model = build_viewcrafter_model(
-            ckpt_path=cfg.get("viewcrafter_ckpt_path", None),
-            config_path=cfg.get("viewcrafter_config_path", None),
-            device=f"{device}:0" if ":" not in device else device,
-        )
-
-        known_extri_intri = None
-        for ts in timestamps:
-            ts_workspace = t0_workspace.replace("0000", ts)
-            os.makedirs(ts_workspace, exist_ok=True)
-
-            filelist = [
-                os.path.join(cam_root, f"{cam}_{ts}.png")
-                if not os.path.isdir(os.path.join(cam_root, cam))
-                else os.path.join(cam_root, cam, f"{cam}_{ts}.png")
-                for cam in train_cams
-            ]
-            # Use flat image layout: cam_root/<cam>_<ts>.png
-            filelist = []
-            for cam in train_cams:
-                cam_dir = os.path.join(cam_root, cam)
-                if os.path.isdir(cam_dir):
-                    filelist.append(os.path.join(cam_dir, f"{cam}_{ts}.png"))
-                else:
-                    filelist.append(os.path.join(cam_root, f"{cam}_{ts}.png"))
-
-            _, known_extri_intri = run_vggt(
-                ts_workspace, filelist, model=recon_model,
-                known_extri_intri=known_extri_intri,
-                interp_pose=True, pts_render_dir="pts_render",
-                video_length=video_length, device=device,
-            )
-
-            run_viewcrafter(
-                ts_workspace,
-                pts_render_dir="pts_render",
-                diffusion_dir=diff_folder,
-                viewcrafter_model=vc_model,
-                img_ori=list(range(len(train_cams))),
-                video_length=video_length,
-            )
+        jobs = view_jobs(t0_workspace, ts_filelists, len(train_cams))
+        generate_views(cfg, jobs, devices)
 
     # ── Stage 3: SfM at time=0 ────────────────────────────────────────────────
     if cfg.get("run_sfm", True):
@@ -190,5 +157,6 @@ def preprocess(config_file: str) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="SparseCam4D Preprocessing Pipeline")
     parser.add_argument("--config", type=str, required=True, help="Path to YAML config file")
+    parser.add_argument("--gpu_ids", type=int, nargs="+", help="Enable T4 mode on one or two visible GPU indices")
     args = parser.parse_args()
-    preprocess(args.config)
+    preprocess(args.config, args.gpu_ids)

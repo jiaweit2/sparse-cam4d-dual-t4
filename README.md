@@ -7,7 +7,7 @@
 > **Zhejiang University**, **Inspatio Research**
 > **CVPR 2026**
 
-**This repository is the official implementation of "SparseCam4D: Spatio-Temporally Consistent 4D Reconstruction from Sparse Cameras".**
+This is a dual-T4 adaptation of the [official SparseCam4D implementation](https://github.com/inspatio/sparse-cam4d). It retains the VGGT + ViewCrafter pipeline, original scene layout, 4D Gaussian/HexPlane model, losses and evaluation.
 
 ## Get started
 
@@ -18,6 +18,16 @@ This code is built upon [4d-gaussian-splatting](https://github.com/fudan-zvg/4d-
 ```shell
 conda env create --file environment.yml
 conda activate sparse4d
+python -m pip install ninja seaborn einops
+```
+
+Use a CUDA toolkit with `nvcc` compatible with your PyTorch build. The rasterizer builds from this checkout on first import. On a notebook with a compatible CUDA PyTorch environment and the other training dependencies already installed, build the local extensions from the repository root:
+
+```shell
+export TORCH_CUDA_ARCH_LIST=7.5  # Tesla T4
+export MAX_JOBS=2
+python -m pip install ninja seaborn einops
+python -m pip install --no-build-isolation ./simple-knn ./pointops2
 ```
 
 ### Data preparation
@@ -57,6 +67,38 @@ balloon1/
 
 ### Running
 
+**Kaggle: one scene on two Tesla T4s**
+
+Select the two-T4 accelerator. Use a writable checkout and set `ModelParams.source_path` and `ModelParams.model_path` in `configs/nvidia/balloon1.yaml` to absolute paths (e.g. the prepared scene under `/kaggle/input` and `/kaggle/working/balloon1` for output). Keep `batch_size: 4` for the original four-view update. From the repository root:
+
+```shell
+export CUDA_VISIBLE_DEVICES=0,1
+export TORCH_CUDA_ARCH_LIST=7.5
+export MAX_JOBS=2
+python -c 'import torch; print([torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())])'
+
+# Only for raw synchronized frames, after configuring the preprocessing weights and paths:
+python preprocess/preprocess.py --config preprocess/configs/balloon1.yaml --gpu_ids 0 1
+
+# For an already prepared scene, start here:
+python train.py --config configs/nvidia/balloon1.yaml --train_gpus 2
+```
+
+Run **one** training process, not `torchrun` or two independent trainers. Each device renders and backpropagates alternating views of the same global batch (minimum two views). Gradients use the global batch size, including for odd batches. GPU 0 combines them and owns Adam, the camera poses, densification/pruning, evaluation and checkpoints. `--train_gpus 1` is the default. See [preprocessing](preprocess/README.md#4-running-the-pipeline) for single-device and multi-device options.
+
+Each card must fit its own working set; two 16 GB cards do **not** act as one 32 GB card. Training keeps FP32 parameters and gradients, transfers active spherical harmonics, and recomputes HexPlane activations in chunks of 65,536 points in dual mode. Lower `--deformation_chunk` to reduce activation memory or use `0` to disable recomputation. No resolution, point limit, clip length or iteration count is reduced automatically. Peak allocation and free memory are logged per GPU every 500 iterations. Large clouds, rasterization buffers and topology changes can still exhaust GPU 0.
+
+Resume an intermediate checkpoint with the same scene, camera order, batch size and config:
+
+```shell
+python train.py --config configs/nvidia/balloon1.yaml --train_gpus 2 \
+    --start_checkpoint /kaggle/working/balloon1/chkpnt7000.pth
+```
+
+Intermediate saves precede the optimizer step, so resume replays that batch. New checkpoints include the learned camera poses, environment optimizer (if enabled) and GPU 0 RNG state. Older checkpoints lack this extra state. Floating-point reduction order can differ from serial training.
+
+Run `python -m unittest discover -s tests -v` for focused checks. The two-device optimizer and native rasterizer checks require two visible CUDA GPUs and the training environment; they skip on a CPU host. T4 peak memory, end-to-end quality and speedup have not been measured.
+
 **1. Training**
 
 Edit the `source_path` and `model_path` fields in the config file, then run:
@@ -67,11 +109,11 @@ python train.py --config configs/nvidia/balloon1.yaml
 
 **2. Pose alignment (before evaluation)**
 
-The SfM camera poses are in a different coordinate system from the original dataset poses. Before evaluating on test cameras, align the poses:
+The SfM camera poses are in a different coordinate system from the original dataset poses. Before evaluating on test cameras, align the poses. Set `model_path` to the training output and `data_root` to the parent of `balloon1/` containing the original train/test transforms:
 
 ```shell
 python scripts/postprocess_pose_sfm2ours.py \
-    --model_path $model_path \
+    --model_path "$model_path" --data_root "$data_root" \
     --scene balloon1 \
     --anchor_cam cam01,cam06,cam10
 ```

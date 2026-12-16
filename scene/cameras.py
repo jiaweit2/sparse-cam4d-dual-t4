@@ -10,7 +10,7 @@
 #
 
 import torch
-from copy import deepcopy
+from copy import copy
 
 class MiniCam:
     def __init__(self, width, height, fovy, fovx, znear, zfar, world_view_transform, full_proj_transform):
@@ -62,9 +62,11 @@ class Camera:
     def distort_time(self):
         return torch.tensor([self.timestamp, self.pseudo_timestamp]).float()
 
-    def cuda(self):
-        cuda_copy = deepcopy(self)
+    def cuda(self, device=None):
+        cuda_copy = copy(self)
+        if device is not None:
+            cuda_copy.data_device = device
         for k, v in cuda_copy.__dict__.items():
             if isinstance(v, torch.Tensor) and v.device != cuda_copy.data_device:
-                cuda_copy.__dict__[k] = v.to(cuda_copy.data_device)
+                cuda_copy.__dict__[k] = v.to(cuda_copy.data_device, non_blocking=True)
         return cuda_copy

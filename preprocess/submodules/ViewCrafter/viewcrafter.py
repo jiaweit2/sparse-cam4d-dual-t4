@@ -61,13 +61,14 @@ class ViewCrafterParams:
 
 
 class ViewCrafter:
-    def __init__(self, save_dir=None, mode='sparse', ckpt_path=None, config_path=None, device='cuda:0'):
+    def __init__(self, save_dir=None, mode='sparse', ckpt_path=None, config_path=None, device='cuda:0', t4_mode=False):
         self.opts = ViewCrafterParams(ckpt_path=ckpt_path, config_path=config_path, mode=mode, device=device)
         if save_dir and os.path.exists(save_dir):
             self.opts.save_dir = save_dir
         else:
             print("save_dir is None or not exist, call set_save_dir() to set save_dir")
         self.device = self.opts.device
+        self.t4_mode = t4_mode
         self.setup_diffusion()
 
     def set_save_dir(self, save_dir):
@@ -84,6 +85,17 @@ class ViewCrafter:
         model_config['params']['unet_config']['params']['use_checkpoint'] = False
         self.model_config = model_config
         model = instantiate_from_config(model_config)
+        if self.t4_mode:
+            from lvdm.modules.attention import BasicTransformerBlock, CrossAttention
+            # Store the autocast UNet weights once, retaining FP32 norms and schedules.
+            for module in model.model.diffusion_model.modules():
+                if isinstance(module, (torch.nn.Linear, torch.nn.Conv1d, torch.nn.Conv2d, torch.nn.Conv3d)):
+                    module.half()
+                if isinstance(module, BasicTransformerBlock):
+                    module.batch_token_limit = 65536
+                if isinstance(module, CrossAttention) and module.spatial:
+                    module.use_sdpa = True
+                    module.forward = module.efficient_forward
         model = model.to(self.device)
         model.cond_stage_model.device = self.device
         model.perframe_ae = self.opts.perframe_ae
@@ -110,7 +122,7 @@ class ViewCrafter:
     def run_diffusion(self, renderings, condition_index=[0]):
         prompts = [self.opts.prompt]
         videos = (renderings * 2. - 1.).permute(3, 0, 1, 2).unsqueeze(0).to(self.device)
-        with torch.no_grad(), torch.cuda.amp.autocast():
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
             batch_samples = image_guided_synthesis(
                 self.diffusion, prompts, videos, self.noise_shape, self.opts.n_samples,
                 self.opts.ddim_steps, self.opts.ddim_eta, self.opts.unconditional_guidance_scale,

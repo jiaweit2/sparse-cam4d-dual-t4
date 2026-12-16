@@ -76,6 +76,11 @@ class MixGaussianModel:
             self._distortion_list.append(deform_network(self.distortion_args).cuda())
             i += 1
 
+    def set_distortion_trainable(self, enabled):
+        self._distortion_list.requires_grad_(enabled)
+        for distortion in self._distortion_list:
+            # Scene normalization is fixed, even when the planes are being optimized.
+            distortion.deformation_net.grid.aabb.requires_grad_(False)
 
     def __init__(self, sh_degree : int, gaussian_dim : int = 3, time_duration: list = [-0.5, 0.5], rot_4d: bool = False, force_sh_3d: bool = False, sh_degree_t : int = 0,
                  distortion_args = None, frame_ratio=1.0, Ntime=300.0):
@@ -120,7 +125,14 @@ class MixGaussianModel:
         self.min_timestep = 1.0/Ntime/frame_ratio
         self.setup_functions()
 
-    def capture(self):
+    def capture(self, training_state=None):
+        optimizer_state = self.optimizer.state_dict()
+        # NumPy scheduler scalars aren't supported by PyTorch's weights-only loader.
+        for group in optimizer_state["param_groups"]:
+            group["lr"] = float(group["lr"])
+        if training_state is not None:
+            # Preserve the original tuple layout for existing render/evaluation tools.
+            optimizer_state["training_state"] = training_state
         if self.gaussian_dim == 3:
             return (
                 self.active_sh_degree,
@@ -133,8 +145,8 @@ class MixGaussianModel:
                 self.max_radii2D,
                 self.xyz_gradient_accum,
                 self.denom,
-                self.optimizer.state_dict(),
-                self.spatial_lr_scale,
+                optimizer_state,
+                float(self.spatial_lr_scale),
                 self._distortion_meta,
                 self._distortion_list.state_dict(),
             )
@@ -151,8 +163,8 @@ class MixGaussianModel:
                 self.xyz_gradient_accum,
                 self.t_gradient_accum,
                 self.denom,
-                self.optimizer.state_dict(),
-                self.spatial_lr_scale,
+                optimizer_state,
+                float(self.spatial_lr_scale),
                 self._t,
                 self._scaling_t,
                 self._rotation_r,
@@ -203,11 +215,12 @@ class MixGaussianModel:
             distort_dict) = model_args
 
         N_distortion = len(self._distortion_meta)
+        self._distortion_list = nn.ModuleList()
         if N_distortion == 0:
             logger.info("Training without Distortion Field!")
         else:
             for _ in range(N_distortion):
-                self._distortion_list.append(deform_network(self.distortion_args).cuda())
+                self._distortion_list.append(deform_network(self.distortion_args).to(self._xyz.device))
 
         if training_args is not None:
             self.training_setup(training_args, differentiable_cameras)
@@ -220,6 +233,8 @@ class MixGaussianModel:
         # #-------------------------- Distortion Field ---------------------------# #
         self._distortion_list.load_state_dict(distort_dict)
         logger.info(f"Restoring Distortion Field from Iteration {iteration} with {len(self._distortion_list)} distortion fields")
+        if training_args is not None and resume_training:
+            return opt_dict.get("training_state")
 
     def construct_list_of_attributes(self):
         l = ['x', 'y', 'z', 'nx', 'ny', 'nz']
@@ -373,8 +388,8 @@ class MixGaussianModel:
 
     def training_setup(self, training_args, differentiable_cameras=None):
         self.percent_dense = training_args.percent_dense
-        self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
-        self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
+        self.xyz_gradient_accum = self._xyz.new_zeros((len(self._xyz), 1))
+        self.denom = torch.zeros_like(self.xyz_gradient_accum)
 
         #! Optimizable Parameters
         #* 4D Gaussian Parameters
@@ -389,7 +404,7 @@ class MixGaussianModel:
         if self.gaussian_dim == 4:
             if training_args.position_t_lr_init < 0:
                 training_args.position_t_lr_init = training_args.position_lr_init
-            self.t_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
+            self.t_gradient_accum = torch.zeros_like(self.xyz_gradient_accum)
             l.append({'params': [self._t], 'lr': training_args.position_t_lr_init * self.spatial_lr_scale, "name": "t"})
             l.append({'params': [self._scaling_t], 'lr': training_args.scaling_lr * 10.0, "name": "scaling_t"})
             if self.rot_4d:
@@ -417,7 +432,8 @@ class MixGaussianModel:
                     }
                 ]
         #* Optimizer
-        self.optimizer = torch.optim.Adam(l, lr=0.0, eps=1e-15)
+        # Avoid a foreach-sized temporary copy of the whole cloud during Adam.
+        self.optimizer = torch.optim.Adam(l, lr=0.0, eps=1e-15, foreach=False)
 
         #! Learning Rate Scheduler
         #* 4D Gaussian Parameters

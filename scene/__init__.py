@@ -97,9 +97,8 @@ class Scene:
 
         #! Generate Dataset
         # # 创建共享缓存（在主进程中完成）
-        manager = Manager()
-        self.shared_cache = manager.dict()
-        self.cache_lock = Lock()
+        self.shared_cache = Manager().dict() if cached_dataset else None
+        self.cache_lock = Lock() if cached_dataset else None
         self.cached_dataset = cached_dataset
         self.train_camera_dataset = SharedCameraDataset(
             self.train_cameras[1.0].copy(), self.white_background,
@@ -114,8 +113,8 @@ class Scene:
 
         logger.info(f"SharedCameraDataset created. Training Dataset: {len(self.train_camera_dataset)} views; Testing Dataset: {len(self.test_camera_dataset)} views")
 
-    def save(self, gaussians:MixGaussianModel, iteration):
-        torch.save((gaussians.capture(), iteration), self.model_path + "/chkpnt" + str(iteration) + ".pth")
+    def save(self, gaussians:MixGaussianModel, iteration, training_state=None):
+        torch.save((gaussians.capture(training_state), iteration), self.model_path + "/chkpnt" + str(iteration) + ".pth")
 
     def getTrainCameras(self, scale=1.0, target_time=None):
         if target_time is None or target_time == self.target_time_train:
