@@ -11,7 +11,8 @@ import sys
 from tempfile import TemporaryDirectory
 
 
-REVISION = SOURCE_TREE = None
+REVISION = "a7bb2ec0a3625d4473fa09686c0f11bc822e2c7b"
+SOURCE_TREE = "b57e1ed34d18676fe43443aca486ca1ebcf07cce"
 SOURCE_PATHS = (
     ".gitignore", ".gitmodules", "LICENSE", "LICENSE_gaussian_splatting.md",
     "arguments", "diff-gaussian-rasterization", "download_models.py", "gaussian_renderer",
@@ -27,8 +28,6 @@ def git(root, *args, data=None):
 
 
 def check_source(source):
-    if not REVISION or not SOURCE_TREE:
-        raise ValueError("No verified dual-T4 native revision pinned yet; refusing to run an unverified checkout")
     if source.is_file():
         heads = git(source.parent, "bundle", "list-heads", source).split()
         if len(heads) != 2 or heads[1] != f"refs/heads/native-{REVISION}":
@@ -226,8 +225,7 @@ def run(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--source", required=True, type=Path,
-                        help=f"Native checkout at {REVISION or '(not yet pinned)'} or exported bundle")
+    parser.add_argument("--source", required=True, type=Path, help=f"Native checkout at {REVISION} or exported bundle")
     parser.add_argument("videos", type=Path, nargs="?", help="Only PP02 cameras 02, 03, 04 and 05")
     parser.add_argument("--work-dir", type=Path, help="Dedicated persistent disk for native code and caches")
     parser.add_argument("--output-root", type=Path, help="Results parent (default: WORK_DIR/results)")

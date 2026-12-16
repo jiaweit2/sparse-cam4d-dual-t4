@@ -23,14 +23,26 @@ Don't activate the ViewCrafter environment or launch two trainers.
 
 ### Bring the exact source to the GPU host
 
-Use a native Git checkout at the exact revision shown by
-`python3 scripts/pp02_enhanced.py --help` as `--source`, or make a
-small, self-contained Git bundle on the machine
-with that checkout. No push, public commit or access to the native repository
-from the GPU host is required.
+Use a native Git checkout at
+[`a7bb2ec0a3625d4473fa09686c0f11bc822e2c7b`](https://github.com/jiaweit2/sparse-cam4d/commit/a7bb2ec0a3625d4473fa09686c0f11bc822e2c7b)
+as `--source`, or make a small, self-contained Git bundle on the machine
+with that checkout. No push or access to the native repository from the
+GPU host is required. If you need a fresh copy, fetch just the pinned
+revision into a **new** directory without checking out the tracked videos:
 
 ```bash
-python3 scripts/pp02_enhanced.py --source /path/to/native-checkout \
+native="$HOME/pp02-native-source"
+mkdir "$native" &&
+    git -C "$native" init -q &&
+    git -C "$native" remote add origin https://github.com/jiaweit2/sparse-cam4d.git &&
+    git -C "$native" fetch --depth=1 --filter=blob:none origin \
+        a7bb2ec0a3625d4473fa09686c0f11bc822e2c7b &&
+    git -C "$native" sparse-checkout set --no-cone '/*' '!/4DGS/' &&
+    git -C "$native" checkout --detach FETCH_HEAD
+```
+
+```bash
+python3 scripts/pp02_enhanced.py --source "$native" \
     --export-source "$HOME/pp02-native.bundle"
 ```
 
@@ -44,13 +56,17 @@ updates or bootstraps the source checkout. Keep the bundle available for reuse.
 
 ### Check input, then try the hardware
 
-Use x86-64 Ubuntu 22.04/24.04, system Python 3 with `venv`, Git,
-`build-essential`, CA certificates, an NVIDIA driver compatible with CUDA
+Use x86-64 Ubuntu 22.04/24.04, Python 3 with `pip`, Git,
+matching GCC/G++ 9-13, CA certificates, an NVIDIA driver compatible with CUDA
 12.4 and HTTPS access for packages, the pinned VGGT submodule and any
 uncached weights. Provide **two free Tesla T4s**. Each has about 15 GiB
-of independent VRAM, not a pooled 30 GiB. The native runtime checks each card.
+of independent VRAM, not a pooled 30 GiB. Native checks require at least
+14 GiB total and 13.5 GiB free on **each** card.
 The launcher preserves a two-device `CUDA_VISIBLE_DEVICES` assignment
-(default `0,1`) and targets compute capability 7.5.
+(default `0,1`) and targets compute capability 7.5. VGGT splits timestamps
+between cards using one calibration. Wan places its FP16 transformer on GPU 0
+and FP32 VAE on GPU 1. Training pairs the real anchor on GPU 0 with a partner
+on GPU 1 and applies one shared optimizer update on GPU 0.
 
 Mount persistent writable disk **outside the source and recordings**.
 For an empty cache budget 40 GB for native setup/builds plus 40.12 GB for
@@ -96,9 +112,10 @@ path. Without overrides the model and result directories are `models/` and
 
 This is **real inference**, not a quick import check: 17 synchronized
 frames at the native 1280x720 PP02 size, all 24 virtual poses, 24 temporal
-and 51-102 spatial Wan calls, then bounded training with a shortened warmup.
-Check the log for work and peak memory on **both** GPUs in geometry, Wan
-and training, and a successful training update. Stop on OOM, missing
+and 51-102 spatial Wan calls, then four training iterations with a one-step
+warmup. Native requires finite results and nonzero peaks for **both** cards
+in `model/smoke.json`, tied to this prepared scene. Check the log for
+calibration, coverage, admitted texture and per-device memory. Stop on OOM, missing
 device activity or failed stages. This does not benchmark quality, guarantee
 later densification will fit or predict the full runtime. The trial is
 fresh-only in `pp02-02-05-wan-enhanced-smoke`; choose another `--output-root`
@@ -115,8 +132,10 @@ to repeat. It cannot take `--frames`, `--resume` or a comparison mode.
 The full run uses all frames and native 30,000-step training, writing
 `pp02-02-05-wan-enhanced/model/chkpnt30000.pth` under the results root.
 For the 114-frame capture, plan for 240 temporal and 342-684 spatial calls.
-Keep the complete capture, receipts, links and original recordings for native
-resume. Never edit `capture.json` or point a new job at an old scene.
+Keep the complete capture, links and original recordings for native resume,
+including `preprocess/wan-progress/` (verified temporal camera/windows and
+spatial timestamps) and checkpoint receipts. Never edit `capture.json` or
+point a new job at an old scene.
 `--frames N` selects an explicit prefix of at least two frames and adds
 `-Nf` to the scene name; it does **not** bound training.
 
