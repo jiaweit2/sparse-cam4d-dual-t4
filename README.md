@@ -24,7 +24,7 @@ Don't activate the ViewCrafter environment or launch two trainers.
 ### Bring the exact source to the GPU host
 
 Use a native Git checkout at
-[`a7bb2ec0a3625d4473fa09686c0f11bc822e2c7b`](https://github.com/jiaweit2/sparse-cam4d/commit/a7bb2ec0a3625d4473fa09686c0f11bc822e2c7b)
+[`cdb5a8fff82a77e54b2fb50c1e06fe11e8b0f4b6`](https://github.com/jiaweit2/sparse-cam4d/commit/cdb5a8fff82a77e54b2fb50c1e06fe11e8b0f4b6)
 as `--source`, or make a small, self-contained Git bundle on the machine
 with that checkout. No push or access to the native repository from the
 GPU host is required. If you need a fresh copy, fetch just the pinned
@@ -36,7 +36,7 @@ mkdir "$native" &&
     git -C "$native" init -q &&
     git -C "$native" remote add origin https://github.com/jiaweit2/sparse-cam4d.git &&
     git -C "$native" fetch --depth=1 --filter=blob:none origin \
-        a7bb2ec0a3625d4473fa09686c0f11bc822e2c7b &&
+        cdb5a8fff82a77e54b2fb50c1e06fe11e8b0f4b6 &&
     git -C "$native" sparse-checkout set --no-cone '/*' '!/4DGS/' &&
     git -C "$native" checkout --detach FETCH_HEAD
 ```
@@ -113,11 +113,17 @@ path. Without overrides the model and result directories are `models/` and
 This is **real inference**, not a quick import check: 17 synchronized
 frames at the native 1280x720 PP02 size, all 24 virtual poses, 24 temporal
 and 51-102 spatial Wan calls, then four training iterations with a one-step
-warmup. Native requires finite results and nonzero peaks for **both** cards
-in `model/smoke.json`, tied to this prepared scene. Check the log for
-calibration, coverage, admitted texture and per-device memory. Stop on OOM, missing
-device activity or failed stages. This does not benchmark quality, guarantee
-later densification will fit or predict the full runtime. The trial is
+warmup. Step two pairs a real frame with a same-time virtual view containing
+measured pixels and admitted Wan texture. The trainer isolates the admitted
+generated pixels and requires a finite, nonzero contribution to the Gaussian
+base-color (DC) gradient. Measured pixels alone cannot pass.
+
+Native checks the scene-specific `model/smoke.json` receipt for finite results,
+nonzero peak allocations on **both** cards, measured and admitted pixel counts
+and a positive `wan.generated_dc_nonzero`. Check the logs for calibration,
+coverage and per-device memory. **Passing proves the generated texture reaches
+training, not that it improves quality.** It does not guarantee that later
+densification will fit or predict the full runtime. The trial is
 fresh-only in `pp02-02-05-wan-enhanced-smoke`; choose another `--output-root`
 to repeat. It cannot take `--frames`, `--resume` or a comparison mode.
 

@@ -11,8 +11,8 @@ import sys
 from tempfile import TemporaryDirectory
 
 
-REVISION = "a7bb2ec0a3625d4473fa09686c0f11bc822e2c7b"
-SOURCE_TREE = "b57e1ed34d18676fe43443aca486ca1ebcf07cce"
+REVISION = "cdb5a8fff82a77e54b2fb50c1e06fe11e8b0f4b6"
+SOURCE_TREE = "45dff87c590a7ebf9f14d2279e9be75ca0d3e5bc"
 SOURCE_PATHS = (
     ".gitignore", ".gitmodules", "LICENSE", "LICENSE_gaussian_splatting.md",
     "arguments", "diff-gaussian-rasterization", "download_models.py", "gaussian_renderer",
