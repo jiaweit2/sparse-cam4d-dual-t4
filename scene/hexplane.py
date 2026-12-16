@@ -226,6 +226,7 @@ class HexPlaneField(nn.Module):
         aabb = torch.tensor([[bounds,bounds,bounds],
                              [-bounds,-bounds,-bounds]])
         self.aabb = nn.Parameter(aabb, requires_grad=False)
+        self.diagnostics = True
         self.grid_config =  [planeconfig]
         self.multiscale_res_multipliers = multires
         self.concat_features = True
@@ -281,12 +282,7 @@ class HexPlaneField(nn.Module):
         self.aabb = nn.Parameter(aabb,requires_grad=False)
         # print(f"Voxel Plane: set aabb={self.aabb}, margin={margin}")
 
-    def get_density(self, pts: torch.Tensor, timestamps: Optional[torch.Tensor] = None):
-        """Computes and returns the densities.
-        timestamps: [-1,1]
-        """
-        pts = normalize_aabb(pts, self.aabb) # pts -> [-1,1]
-
+    def _check_inputs(self, pts, timestamps):
         #! safety check: check if the coordinates are out of bounds
         #* 检查坐标越界[-1,1] *#
         over = (torch.abs(pts) > 1.0).any(dim=1).sum().item()
@@ -311,6 +307,10 @@ class HexPlaneField(nn.Module):
             if torch.isnan(p).any():
                 logger.warning(f"grid plane #{i} has {torch.isnan(p).sum()} nan")
 
+    def get_density(self, pts: torch.Tensor, timestamps: Optional[torch.Tensor] = None):
+        pts = normalize_aabb(pts, self.aabb)
+        if self.diagnostics:
+            self._check_inputs(pts, timestamps)
         pts = torch.clamp(pts, -1.0 + 1e-6, 1.0 - 1e-6)
         # timestamps = torch.clamp(timestamps, -1.0, 0.9999)
         pts = torch.cat((pts, timestamps), dim=-1)  # [n_rays, n_samples, 4]
@@ -325,7 +325,7 @@ class HexPlaneField(nn.Module):
         if len(features) < 1:
             features = torch.zeros((0, 1)).to(features.device)
 
-        if torch.isnan(features).any():
+        if self.diagnostics and torch.isnan(features).any():
             logger.warning(f"interpolate_ms_features {features.shape} has {torch.isnan(features).sum()} nan")
 
         return features

@@ -16,7 +16,7 @@ from .diff_gaussian_rasterization import GaussianRasterizationSettings, Gaussian
 from scene.gaussian_model import GaussianModel
 from scene.mix_gaussian_model import MixGaussianModel
 from utils.sh_utils import eval_sh, eval_shfs_4d
-from utils.dual_training import deform_in_chunks, native_sh_features
+from utils.dual_training import deform_in_chunks, deformation_chunk, device_headroom, native_sh_features
 from loguru import logger
 
 def proj_uv(xyz, cam):
@@ -337,11 +337,16 @@ def differentiable_render_with_hexplane(
                 shs = None
                 assert distortion.deformation_net.args.no_dshs is True # 禁用shs变换
 
-                if torch.isnan(means3D).any():
+                distortion.deformation_net.grid.diagnostics = pipe.debug or not getattr(pipe, "dual", False)
+                if distortion.deformation_net.grid.diagnostics and torch.isnan(means3D).any():
                     logger.warning(f"{viewpoint_camera.image_name}: inputs pts coord {means3D.shape} has {torch.isnan(means3D).any(dim=1).sum()} nan")
-                distort_time = (viewpoint_camera.distort_time * pc.frame_ratio).to(means3D.device).expand(means3D.shape[0], -1)
-                assert distort_time.max().item() < 1.0, distort_time.max().item()
+                time = viewpoint_camera.distort_time * pc.frame_ratio
+                if not (time.max() < 1.0):
+                    raise ValueError(f"Invalid normalized distortion timestamp: {time}")
+                distort_time = time.to(means3D.device).expand(means3D.shape[0], -1)
                 chunk_size = getattr(pipe, "deformation_chunk", 0)
+                if chunk_size is None:
+                    chunk_size = deformation_chunk(len(means3D), device_headroom(means3D.device))
                 if chunk_size and torch.is_grad_enabled():
                     outputs = deform_in_chunks(distortion, means3D, scales, rotations, opacity, distort_time, chunk_size)
                 else:
@@ -429,12 +434,13 @@ def differentiable_render_with_hexplane(
         time_logger.update(f"{batch_idx} - Render: prefilter 1")
 
     # Rasterize visible Gaussians to image, obtain their radii (on screen).
+    view = differentiable_camera.world_view_transform
     rendered_image, radii, depth, alpha, flow, covs_com = rasterizer(
         tanfovx = tanfovx,
         tanfovy = tanfovy,
-        viewmatrix = differentiable_camera.world_view_transform,
-        projmatrix = differentiable_camera.full_proj_transform,
-        campos = differentiable_camera.camera_center,
+        viewmatrix = view,
+        projmatrix = (view.unsqueeze(0).bmm(differentiable_camera.projection_matrix.unsqueeze(0))).squeeze(0),
+        campos = view.inverse()[3, :3],
         means3D = means3D,
         means2D = means2D,
         shs = shs,

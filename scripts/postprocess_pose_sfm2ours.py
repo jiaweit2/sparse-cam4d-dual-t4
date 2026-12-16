@@ -51,7 +51,7 @@ def parse_transforms(transforms, opengl=False):
     print(list(Rs.keys())[0], Rs[list(Rs.keys())[0]])
     return Rs, ts, image_paths
 
-def update_sfm_transforms(transforms, Rs, ts, cams, dataset_type):
+def update_sfm_transforms(transforms, Rs, ts, cams, dataset_type, frame_count=None):
     """
     Update the transforms with new Rs and ts.
     """
@@ -64,8 +64,13 @@ def update_sfm_transforms(transforms, Rs, ts, cams, dataset_type):
         transform_matrix[:3, :3] = Rs[id]
         transform_matrix[:3, 3] = ts[id]
         frame['transform_matrix'] = transform_matrix.tolist()
-        frame['file_path'] = frame['file_path']+".png"
-        if dataset_type == "n3v":
+        if not frame['file_path'].endswith(".png"):
+            frame['file_path'] += ".png"
+        if frame_count is not None:
+            if not 0 <= int(timestamp) < frame_count:
+                raise ValueError(f"Frame {fn} outside the {frame_count}-frame scene")
+            frame['time'] = int(timestamp) / frame_count
+        elif dataset_type == "n3v":
             frame['time'] = frame['time'] / 10.0
         elif dataset_type == "technicolor":
             frame['time'] = int(timestamp) / 50.0
@@ -101,6 +106,7 @@ if __name__ == '__main__':
     parser.add_argument("--anchor_cam", type=str, default="cam01,cam06,cam10")
     parser.add_argument("--data_root", type=str, default="/mnt/afs/panweihong/data/NvidiaDynamicScenes/normal")
     parser.add_argument("--model_path", type=str, required=True)
+    parser.add_argument("--frame-count", type=int, help="Normalize synchronized frame IDs by the scene's Ntime")
     args = parser.parse_args()
 
     dataset_type = args.dataset_type
@@ -142,7 +148,9 @@ if __name__ == '__main__':
     ours_Rs_trans, ours_ts_trans = batch_transform_poses(sfm_Rs, sfm_ts, scale, R_BA, t_BA, sfm_mean, sfm_scale, our_mean, our_scale)
 
     #* Save
-    sfm_transforms_frames_to_ours = update_sfm_transforms(sfm_transforms_frames, ours_Rs_trans, ours_ts_trans, list(sfm_Rs_all.keys()), dataset_type)
+    sfm_transforms_frames_to_ours = update_sfm_transforms(
+        sfm_transforms_frames, ours_Rs_trans, ours_ts_trans, list(sfm_Rs_all.keys()), dataset_type, args.frame_count
+    )
     sfm_test_transforms['frames'] = sfm_transforms_frames_to_ours
     if 'fl_x' in sfm_transforms_frames:
         sfm_test_transforms['fl_x'] = our_transforms[0]['fx']

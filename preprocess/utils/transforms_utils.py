@@ -30,7 +30,7 @@ def colmap2blender(
     sfm_space = os.path.join(workspace, sparse_folder, "0")
     cameras, images, _ = read_model(sfm_space)
     N_interp = len(images)
-    images = dict(sorted(images.items(), key=lambda item: item[0]))
+    images = dict(sorted(images.items(), key=lambda item: item[1].name))
 
     transforms = []
     for _, im in images.items():
@@ -69,12 +69,14 @@ def colmap2blender(
             "position": c2w[:3, 3].tolist(),
             "rotation": c2w[:3, :3].tolist(),
             "fx": fx, "fy": fy, "cx": cx, "cy": cy,
-            "time_pseudo": (im.id - 1) / N_interp if frame_id % (video_len - 1) != 0 else 0,
+            "time_pseudo": frame_id / N_interp if frame_id % (video_len - 1) != 0 else 0,
             "time": timestamp,
             "is_true_image": 1 if frame_id % (video_len - 1) == 0 else 0,
         }
         transforms.append(camera)
 
+    if [camera["id"] for camera in transforms] != list(range(N_interp)):
+        raise ValueError("COLMAP did not register a consecutive sequence of views starting at frame zero")
     transforms_path = os.path.join(workspace, transforms_fn)
     with open(transforms_path, "w") as f:
         json.dump(transforms, f, indent=4)
@@ -110,6 +112,8 @@ def extend_anchor_to_all_timestamps(
 
     anchor_real = [c for c in anchor_cam_infos if c["is_true_image"]]
     anchor_pseudo = [c for c in anchor_cam_infos if not c["is_true_image"]]
+    if len(anchor_real) != len(input_cams):
+        raise ValueError("COLMAP anchor count does not match the synchronized training cameras")
     logger.info(f"Extending {len(anchor_real)} real + {len(anchor_pseudo)} pseudo cams × {total_ts} timestamps")
 
     extend_cam_infos = []

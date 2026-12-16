@@ -9,6 +9,7 @@ from torchvision import transforms as TF
 from loguru import logger
 
 from utils import load_submodule  # noqa: E402
+from utils.workspace import available_workspace, projection_batch
 
 _SUBMODULES = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "submodules")
 _VGGT_PATH = os.path.join(_SUBMODULES, "VGGT")
@@ -23,7 +24,6 @@ _pvd = load_submodule("pvd_utils", os.path.join(_SUBMODULES, "ViewCrafter", "uti
 to_numpy = _pvd.to_numpy
 generate_traj_interp = _pvd.generate_traj_interp
 setup_renderer = _pvd.setup_renderer
-render_pcd = _pvd.render_pcd
 save_render = _pvd.save_render
 save_video = _pvd.save_video
 import torch.nn.functional as F
@@ -121,6 +121,7 @@ def run_vggt(
     pts_render_dir: str = "pts_render",
     video_length: int = 25,
     device: str = "cuda",
+    adaptive: bool = False,
 ):
     """Run VGGT prediction + optional pose interpolation + point cloud rendering.
 
@@ -166,7 +167,7 @@ def run_vggt(
         logger.info(f"[VGGT] Interpolating poses and rendering point cloud to {pts_render_dir}")
         _interp_and_render(
             workspace, extrinsic, intrinsic, images, upsample_images, pts3d,
-            depths, confs, pts_render_dir=pts_render_dir, video_length=video_length
+            depths, confs, pts_render_dir=pts_render_dir, video_length=video_length, adaptive=adaptive
         )
 
     return None, known_extri_intri
@@ -174,7 +175,7 @@ def run_vggt(
 
 def _interp_and_render(
     workspace, extrinsic, intrinsic, images, upsample_images,
-    pts3d, depths, confs, pts_render_dir="pts_render", video_length=25
+    pts3d, depths, confs, pts_render_dir="pts_render", video_length=25, adaptive=False
 ):
     H, W = images[0].shape[:2]
     focals = torch.tensor([[intrinsic[i, 0, 0], intrinsic[i, 1, 1]] for i in range(intrinsic.shape[0])])
@@ -185,16 +186,21 @@ def _interp_and_render(
     )
 
     # PyTorch3D replicates the cloud once per camera; bound that working set.
-    pcd_pts = [i.detach().reshape(-1, 3) for i in pts3d]
+    from pytorch3d.structures import Pointclouds
+    points = pts3d.reshape(-1, 3).to(images.device)
+    cloud = Pointclouds(points=[points], features=[images.reshape(-1, 3).float()])
     uh, uw = upsample_images[0].shape[:2]
+    batch = projection_batch(available_workspace(images.device), len(points), H * W, uh * uw,
+                             num_views) if adaptive else 4
     render_results = torch.empty((num_views, uh, uw, 3), dtype=torch.float32, device="cpu")
-    for start in range(0, num_views, 4):
-        end = min(start + 4, num_views)
+    for start in range(0, num_views, batch):
+        end = min(start + batch, num_views)
         renderer = setup_renderer(camera_traj[start:end], image_size=(H, W))["renderer"]
-        frames, _ = render_pcd(pcd_pts, images, None, end - start, renderer, images.device, nbv=False)
+        frames = renderer(cloud.extend(end - start))
         render_results[start:end].copy_(F.interpolate(
             frames.permute(0, 3, 1, 2), size=(uh, uw), mode="bilinear", align_corners=False
         ).permute(0, 2, 3, 1))
+        del frames
 
     # Replace anchor frames with original images
     for i in range(len(images)):

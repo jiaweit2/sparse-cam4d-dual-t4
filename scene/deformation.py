@@ -77,6 +77,7 @@ class Deformation(nn.Module):
 
     def query_time(self, rays_pts_emb, scales_emb, rotations_emb, time_feature, time_emb):
         #! normalize timestamps, [0,1) -> [-1,1)
+        shared_time = time_emb.stride(0) == 0 and not time_emb.requires_grad
         time_emb = time_emb * 2 - 1
 
         if self.no_grid:
@@ -86,13 +87,13 @@ class Deformation(nn.Module):
             grid_feature = self.grid(rays_pts_emb[:,:3], time_emb)
             if self.grid_pe > 1:
                 grid_feature = poc_fre(grid_feature,self.grid_pe)
-            hidden = torch.cat([grid_feature],-1)
+            hidden = grid_feature
 
         hidden = self.feature_out(hidden)
 
         if self.apply_film_modulate:
             #* FiLM modulate
-            gamma_beta = self.film_layer(time_emb)  # [B, 2W]
+            gamma_beta = self.film_layer(time_emb[:1] if shared_time else time_emb)
             gamma, beta = gamma_beta.chunk(2, dim=-1)  # [B, W] each
             h_modulated = self.modulation(hidden, gamma, beta)
             return h_modulated
@@ -126,27 +127,24 @@ class Deformation(nn.Module):
             pts = rays_pts_emb[:,:3]
         else:
             dx = self.pos_deform(hidden) # direct
-            if torch.isnan(dx).any():
+            if self.grid.diagnostics and torch.isnan(dx).any():
                 logger.warning(f"{torch.isnan(dx).any(dim=1).sum()} dx has nan")
-            pts = torch.zeros_like(rays_pts_emb[:,:3])
             pts = rays_pts_emb[:,:3]*mask + dx
 
         if self.args.no_ds :
             scales = scales_emb[:,:3]
         else:
             ds = self.scales_deform(hidden)
-            if torch.isnan(ds).any():
+            if self.grid.diagnostics and torch.isnan(ds).any():
                 logger.warning(f"{torch.isnan(ds).any(dim=1).sum()} ds has nan")
-            scales = torch.zeros_like(scales_emb[:,:3])
             scales = scales_emb[:,:3]*mask + ds
 
         if self.args.no_dr :
             rotations = rotations_emb[:,:4]
         else:
             dr = self.rotations_deform(hidden)
-            if torch.isnan(dr).any():
+            if self.grid.diagnostics and torch.isnan(dr).any():
                 logger.warning(f"{torch.isnan(dr).any(dim=1).sum()} dr has nan")
-            rotations = torch.zeros_like(rotations_emb[:,:4])
             if self.args.apply_rotation:
                 d_quat = axis_angle_to_quaternion(dr) # mlp output axis-angle instead of delta_quat
                 rotations = batch_quaternion_multiply(rotations_emb[:,:4]*mask, d_quat)
@@ -157,9 +155,8 @@ class Deformation(nn.Module):
             opacity = opacity_emb[:,:1]
         else:
             do = self.opacity_deform(hidden)
-            if torch.isnan(do).any():
+            if self.grid.diagnostics and torch.isnan(do).any():
                 logger.warning(f"{torch.isnan(do).any(dim=1).sum()} do has nan")
-            opacity = torch.zeros_like(opacity_emb[:,:1])
             opacity = opacity_emb[:,:1]*mask + do
 
         if self.args.no_dshs:
@@ -220,17 +217,8 @@ class deform_network(nn.Module):
         points = self.deformation_net(points)
         return points
     def forward_dynamic(self, point, scales=None, rotations=None, opacity=None, shs=None, times_sel=None):
-        point_emb = poc_fre(point,self.pos_poc)
-        scales_emb = poc_fre(scales,self.rotation_scaling_poc)
-        rotations_emb = poc_fre(rotations,self.rotation_scaling_poc)
-        means3D, scales, rotations, opacity, shs, dx, ds, dr, do, dshs = self.deformation_net( point_emb,
-                                                scales_emb,
-                                                rotations_emb,
-                                                opacity,
-                                                shs,
-                                                None,
-                                                times_sel)
-        return means3D, scales, rotations, opacity, shs, dx, ds, dr, do, dshs
+        # Deformation reads only the raw XYZ/scale/quaternion prefix of each encoding.
+        return self.deformation_net(point, scales, rotations, opacity, shs, None, times_sel)
     def get_mlp_parameters(self):
         return self.deformation_net.get_mlp_parameters() + list(self.timenet.parameters())
     def get_grid_parameters(self):

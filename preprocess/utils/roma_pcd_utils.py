@@ -36,8 +36,8 @@ def build_roma_model(
     device: str = "cuda",
 ):
     """Load RoMa indoor model."""
-    weights = torch.load(roma_indoor_ckpt, map_location=device)
-    dinov2_weights = torch.load(dinov2_ckpt, map_location=device)
+    weights = torch.load(roma_indoor_ckpt, map_location="cpu")
+    dinov2_weights = torch.load(dinov2_ckpt, map_location="cpu")
     model = roma_indoor(device=device, weights=weights, dinov2_weights=dinov2_weights)
     logger.info("RoMa model loaded")
     return model
@@ -71,27 +71,10 @@ def _scale_K(K, orig_size, target_size):
 
 # ── RoMa matching + triangulation ─────────────────────────────────────────────
 
-def run_roma(workspace: str, transforms_data: list, roma_model) -> tuple:
-    """Match two views with RoMa and triangulate 3D points.
-
-    Args:
-        workspace: root dir; file_path in transforms_data is relative to this.
-        transforms_data: list of exactly 2 camera dicts.
-        roma_model: loaded RoMa model.
-
-    Returns:
-        (coords1, coords2, points3d, colors) — all numpy arrays.
-    """
-    assert len(transforms_data) == 2
-    K1, c2w1, path1, size1 = _parse_transform(transforms_data[0])
-    K2, c2w2, path2, size2 = _parse_transform(transforms_data[1])
-    path1 = os.path.join(workspace, path1)
-    path2 = os.path.join(workspace, path2)
-
-    device = next(roma_model.parameters()).device
+def _triangulate(roma_model, warp, certainty, transforms_data):
+    K1, c2w1, _, size1 = _parse_transform(transforms_data[0])
+    K2, c2w2, _, size2 = _parse_transform(transforms_data[1])
     H, W = roma_model.get_output_resolution()
-
-    warp, certainty = roma_model.match(path1, path2, device=device)
     matches, _ = roma_model.sample(warp, certainty)
     kpts1, kpts2 = roma_model.to_pixel_coordinates(matches, H, W, H, W)
 
@@ -110,19 +93,34 @@ def run_roma(workspace: str, transforms_data: list, roma_model) -> tuple:
     P1 = K1s @ _c2w_to_w2c(c2w1)
     P2 = K2s @ _c2w_to_w2c(c2w2)
 
+    if not len(kpts1):
+        raise RuntimeError("RoMa returned no interior matches for the camera pair")
     pts4d = cv2.triangulatePoints(P1, P2, kpts1.T.astype(np.float32), kpts2.T.astype(np.float32))
     pts3d = (pts4d[:3] / pts4d[3:]).T  # (N, 3)
+    return kpts1, kpts2, pts3d
+
+
+def run_roma(workspace, transforms_data, roma_model, cloud=True, depth_points=None):
+    """Share the dense match, not the stochastic samples or cloud outlier filter."""
+    path1, path2 = [os.path.join(workspace, camera["file_path"]) for camera in transforms_data]
+    device = next(roma_model.parameters()).device
+    warp, certainty = roma_model.match(path1, path2, device=device)
+    if cloud:
+        kpts1, kpts2, pts3d = _triangulate(roma_model, warp, certainty, transforms_data)
+    if depth_points is not None:
+        depth_points.append(_triangulate(roma_model, warp, certainty, transforms_data)[2])
+    if not cloud:
+        return
 
     # Color from average of both views
     from PIL import Image as PILImage
-    imgA = np.array(PILImage.open(path1).resize((W, H))).astype(np.float32) / 255.0
-    imgB = np.array(PILImage.open(path2).resize((W, H))).astype(np.float32) / 255.0
+    H, W = roma_model.get_output_resolution()
+    with PILImage.open(path1) as first, PILImage.open(path2) as second:
+        imgA = np.array(first.convert("RGB").resize((W, H))).astype(np.float32) / 255.0
+        imgB = np.array(second.convert("RGB").resize((W, H))).astype(np.float32) / 255.0
     c1 = kpts1.astype(int)
     c2 = kpts2.astype(int)
-    colors = np.array([
-        (imgA[v, u] + imgB[v2, u2]) / 2.0
-        for (u, v), (u2, v2) in zip(c1, c2)
-    ])
+    colors = (imgA[c1[:, 1], c1[:, 0]] + imgB[c2[:, 1], c2[:, 0]]) / 2.0
 
     # Filter outliers by distance from origin
     norms = np.linalg.norm(pts3d, axis=1)
@@ -133,6 +131,7 @@ def run_roma(workspace: str, transforms_data: list, roma_model) -> tuple:
 
 # ── Motion mask generation ────────────────────────────────────────────────────
 
+@torch.no_grad()
 def generate_motion_masks(
     output_root: str,
     cam_root: str,
@@ -158,12 +157,12 @@ def generate_motion_masks(
 
     net_maskrcnn = torchvision.models.detection.maskrcnn_resnet50_fpn(pretrained=True).cuda().eval()
 
-    _MOVABLE_LABELS = {1, 2, 4, 8, 17, 18, 28, 36, 41}  # person, bicycle, motorcycle, truck, cat, dog, umbrella, snowboard, skateboard
+    movable_labels = torch.tensor([1, 2, 4, 8, 17, 18, 28, 36, 41], device="cuda")
 
     for cam in train_cams:
         cam_dir = os.path.join(cam_root, cam)
         if os.path.isdir(cam_dir):
-            img_list = sorted(os.listdir(cam_dir))
+            img_list = sorted(f for f in os.listdir(cam_dir) if f.startswith(f"{cam}_") and f.endswith(".png"))
             img_dir = cam_dir
         else:
             img_dir = cam_root
@@ -174,7 +173,9 @@ def generate_motion_masks(
         save_dir = os.path.join(output_root, "motion_masks", cam)
         os.makedirs(save_dir, exist_ok=True)
 
-        if len(img_list) == len(os.listdir(save_dir)):
+        if not img_list:
+            raise ValueError(f"No input frames for {cam} at {img_dir}")
+        if all(os.path.isfile(os.path.join(save_dir, name)) for name in img_list):
             logger.info(f"Motion masks for {cam} already exist, skipping")
             continue
 
@@ -205,25 +206,23 @@ def generate_motion_masks(
             flow_mask = skimage.morphology.binary_opening(e_dist > flow_threshold, skimage.morphology.disk(1))
 
             # MaskRCNN semantic mask
-            img_pil = PILImage.open(img_path).resize((1024, 576))
+            with PILImage.open(img_path) as image:
+                img_pil = image.convert("RGB").resize((1024, 576))
             img_t = torchvision.transforms.functional.to_tensor(img_pil).cuda()
-            with torch.no_grad():
-                preds = net_maskrcnn([img_t])[0]
-            sem_mask = torch.ones(576, 1024, dtype=torch.float32).cuda()
-            for k in range(preds["masks"].size(0)):
-                if preds["scores"][k] > 0.5 and preds["labels"][k].item() in _MOVABLE_LABELS:
-                    sem_mask[preds["masks"][k, 0] > 0.5] = 0.0
-            sem_mask = (sem_mask < 1e-3).cpu().numpy()
+            preds = net_maskrcnn([img_t])[0]
+            moving = torch.isin(preds["labels"], movable_labels)
+            selected = moving & (preds["scores"] > 0.5)
+            sem_mask = ((preds["masks"][:, 0] > 0.5) & selected[:, None, None]).any(0).cpu().numpy()
+            del preds
             sem_mask = cv2.resize(sem_mask.astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST).astype(bool)
 
             combined = skimage.morphology.dilation(
                 flow_mask | sem_mask, skimage.morphology.disk(2)
             )
             img_name = os.path.basename(img_path)
-            cv2.imwrite(
-                os.path.join(save_dir, img_name),
-                np.uint8(np.clip(combined, 0, 1) * 255),
-            )
+            path = os.path.join(save_dir, img_name)
+            if not cv2.imwrite(path, np.uint8(np.clip(combined, 0, 1) * 255)):
+                raise OSError(f"Failed to write motion mask {path}")
 
 
 def _load_motion_masks(motion_folder: str, mask_paths: list, target_shape: tuple = ()) -> np.ndarray:
@@ -239,7 +238,7 @@ def _load_motion_masks(motion_folder: str, mask_paths: list, target_shape: tuple
 
 # ── Point cloud merging ───────────────────────────────────────────────────────
 
-def merge_fgd_pts(
+def roma_frames(
     output_root: str,
     transforms_fn: str,
     train_cams: list,
@@ -248,18 +247,13 @@ def merge_fgd_pts(
     video_len: int = 25,
     skip: int = 1,
     sparse_folder: str = "sparse",
-    ply_fn: str = "vc_roma_sfm_300.ply",
+    timestamps=None,
+    cloud=True,
+    depth_root=None,
+    vda_path=None,
+    seed=None,
 ):
-    """Merge foreground (dynamic) and background (static) point clouds using RoMa.
-
-    Core logic:
-    - For each frame pair <t, t+1>: RoMa matching → split into foreground/background by motion mask
-    - Foreground: append per-frame with time = t/Nframes
-    - Background: from t=0 only, with random time in [-0.1, 1.1]
-    - SfM points from t=0: also append with random time
-
-    Output: output_root/ply_fn
-    """
+    """Process complete timestamps and return only compact point arrays for ordered merging."""
     motion_mask_folder = os.path.join(output_root, "motion_masks")
     t0_workspace = os.path.join(output_root, "preprocess", "time_0000")
     json_path = os.path.join(t0_workspace, transforms_fn)
@@ -270,34 +264,31 @@ def merge_fgd_pts(
     all_transforms = sorted(all_transforms, key=lambda x: x["id"])
     stride = (video_len - 1) // skip
     transforms_data = all_transforms[::stride][:len(train_cams)]
-    # Fix file_path to point at t=0 cam images
-    for i, cam in enumerate(train_cams):
-        transforms_data[i]["file_path"] = os.path.join("images", f"{cam}_0000.png")
-    logger.info(f"Anchor cameras: {[d['file_path'] for d in transforms_data]}")
+    if len(transforms_data) != len(train_cams):
+        raise ValueError("Missing anchor transforms for RoMa")
 
     H_r, W_r = roma_model.get_output_resolution()
-
-    xyzs, rgbs, times = [], [], []
-    static_xyz_list, static_rgb_list = [], []
-
-    for t in tqdm(range(Nframes), desc="Merging foreground pts"):
-        ts_workspace = os.path.join(output_root, "preprocess", f"time_{t:04d}")
-        mask_paths = [
-            os.path.join(motion_mask_folder, cam, f"{cam}_{t:04d}.png")
-            for cam in train_cams
-        ]
-        motion_masks = _load_motion_masks(
-            motion_mask_folder, mask_paths, target_shape=(W_r, H_r)
-        )
-
-        # Update file_path to current timestamp
-        if t > 0:
-            for i, cam in enumerate(train_cams):
-                transforms_data[i]["file_path"] = os.path.join("images", f"{cam}_{t:04d}.png")
+    if depth_root:
+        from .depth_utils import align_frame
+    results = []
+    for t in tqdm(range(Nframes) if timestamps is None else timestamps, desc="RoMa"):
+        if seed is not None:
+            torch.manual_seed(seed + t)
+            np.random.seed(seed + t)
+        if cloud:
+            paths = [os.path.join(motion_mask_folder, cam, f"{cam}_{t:04d}.png") for cam in train_cams]
+            motion_masks = _load_motion_masks(motion_mask_folder, paths, target_shape=(W_r, H_r))
+        for i, cam in enumerate(train_cams):
+            transforms_data[i]["file_path"] = os.path.join("images", f"{cam}_{t:04d}.png")
 
         xyz_t, rgb_t = [], []
+        static_xyz_list, static_rgb_list = [], []
+        depth_points = [] if depth_root else None
         for i in range(len(transforms_data) - 1):
-            c1, c2, pts3d, colors = run_roma(output_root, transforms_data[i:i + 2], roma_model)
+            pair = run_roma(output_root, transforms_data[i:i + 2], roma_model, cloud, depth_points)
+            if not cloud:
+                continue
+            c1, c2, pts3d, colors = pair
             fgd = (motion_masks[i][c1[:, 1], c1[:, 0]] > 0) | (motion_masks[i + 1][c2[:, 1], c2[:, 0]] > 0)
             xyz_t.append(pts3d[fgd])
             rgb_t.append(colors[fgd])
@@ -306,6 +297,11 @@ def merge_fgd_pts(
                 static_xyz_list.append(pts3d[~fgd])
                 static_rgb_list.append(colors[~fgd])
 
+        if depth_root:
+            align_frame(depth_root, vda_path, train_cams, t, transforms_data, depth_points)
+        if not cloud:
+            continue
+        xyzs, rgbs, times = [], [], []
         xyz_t = np.concatenate(xyz_t, axis=0)
         rgb_t = np.concatenate(rgb_t, axis=0)
         xyzs.append(xyz_t)
@@ -329,10 +325,15 @@ def merge_fgd_pts(
                 rgbs.append(np.uint8(np.clip(sfm_rgb_f, 0, 1) * 255))
                 times.append(np.random.rand(len(sfm_xyz)) * 1.2 - 0.1)
 
-    xyz_all = np.concatenate(xyzs, axis=0)
-    rgb_all = np.concatenate(rgbs, axis=0)
-    time_all = np.concatenate(times, axis=0)
+        results.append((t, np.concatenate(xyzs), np.concatenate(rgbs), np.concatenate(times)))
+    return results
 
+
+def write_cloud(output_root, results, Nframes, ply_fn="vc_roma_sfm_300.ply"):
+    results.sort(key=lambda frame: frame[0])
+    if [frame[0] for frame in results] != list(range(Nframes)):
+        raise ValueError("Missing or duplicate RoMa timestamps")
+    xyz_all, rgb_all, time_all = (np.concatenate(values) for values in list(zip(*results))[1:])
     ply_path = os.path.join(output_root, ply_fn)
     store_ply_with_time(ply_path, xyz_all, rgb_all, time_all)
     logger.info(f"Saved {len(xyz_all)} points → {ply_path}  (time: {time_all.min():.2f}~{time_all.max():.2f})")
@@ -350,7 +351,7 @@ def run_roma_pcd(
     ply_fn: str = "vc_roma_sfm_300.ply",
 ):
     """Stage 5 entry point."""
-    merge_fgd_pts(
+    results = roma_frames(
         output_root=output_root,
         transforms_fn=transforms_fn,
         train_cams=train_cams,
@@ -359,5 +360,5 @@ def run_roma_pcd(
         video_len=video_len,
         skip=skip,
         sparse_folder=sparse_folder,
-        ply_fn=ply_fn,
     )
+    write_cloud(output_root, results, Nframes, ply_fn)

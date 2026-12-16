@@ -61,6 +61,9 @@ pip install "git+https://github.com/facebookresearch/pytorch3d.git@V0.7.8"
 
 # COLMAP (required for SfM stage)
 conda install -c conda-forge colmap
+# VideoDepthAnything input encoding and depth visualization
+conda install -c conda-forge ffmpeg
+pip install imageio-ffmpeg
 ```
 
 > `timm==0.6.7` is pinned because FlowFormerPlusPlus uses APIs removed in `timm>=0.9`.
@@ -99,6 +102,7 @@ flowformer_ckpt: /path/to/sintel.pth
 device: cuda
 gpu_id: 0
 video_length: 25
+ddim_steps: 50            # optional: 25 for faster sampling, 50 by default
 ```
 
 See `configs/balloon1.yaml` for a full example with all options.
@@ -117,9 +121,15 @@ CUDA_VISIBLE_DEVICES=0,1 python preprocess.py --config configs/balloon1.yaml --g
 CUDA_VISIBLE_DEVICES=0 python preprocess.py --config configs/balloon1.yaml --gpu_ids 0
 ```
 
-`--gpu_ids` selects logical indices within the visible devices and overrides `gpu_id` in the YAML. Start this as a fresh process before CUDA initialization. GPU 0 estimates calibration at timestamp 0000 once. The workers share that calibration and split whole timestamps, not cameras or frames within a clip. Both finish VGGT projection and release its weights before loading ViewCrafter. SfM, transform export and optional RoMa/depth stages stay on the primary process.
+For PP02 or Cookie 03, use the [profile generator and commands](../README.md#pp02-and-cookie-03-two-t4s-25-ddim-steps) from the repository root instead. The profiles check the selected cameras for consecutive 1280x720 inputs, 114 or 204 frames each. Use a fresh output root when changing inputs, checkpoints or step count: completed motion masks and VDA EXRs can be reused. Cache the torchvision Mask R-CNN weights as well as OpenCLIP for offline runs.
 
-T4 mode uses FP16 autocast, FP16 UNet linear/convolution weights and PyTorch spatial attention. It batches independent frames or pixel tracks inside transformer blocks without shortening temporal attention. Noise is seeded per timestamp so assignment to a different worker doesn't change the seed. Outputs need not be bit-identical to the original run. Allow host RAM for model loading and disk space for projected and synthesized frames across all timestamps.
+`--gpu_ids` selects logical indices within the visible devices and overrides `gpu_id` in the YAML. Start a fresh process before CUDA initialization. GPU 0 estimates calibration at timestamp 0000 once. Workers share that calibration and split whole timestamps. Both finish VGGT projection and release its weights before loading ViewCrafter. CPU-only COLMAP starts after all time-zero images are written and overlaps later clips. Transform export waits for both synthesis and reconstruction.
+
+T4 mode uses FP16 autocast, FP16 UNet linear/convolution weights and PyTorch scaled dot-product attention where supported. VGGT projection batches, attention chunks and 2D VAE batches adapt to per-device headroom, leaving an estimated reserve of at least 2 GiB. Attention still spans the full sequence. Each worker prefetches the next clip and reuses fixed prompt and blank-image conditioning, never the denoising predictions. Noise is seeded by timestamp. Outputs need not be bit-identical; 25 DDIM steps can affect quality even though clip length and trajectory are unchanged.
+
+Workers split motion masks and Video Depth Anything by whole camera, keeping each video in order. After those finish, RoMa runs on alternating timestamps. Cloud and depth alignment share dense matches but sample separately. The primary process merges points in timestamp order and writes depth visualizations. Worker and subprocess errors stop the pipeline.
+
+Stage logs include throughput and per-worker PyTorch peak allocated/reserved memory in GiB, including VDA in its own process. `Projection total`, `Synthesis total` (including the COLMAP wait) and `Geometry and depth total` measure wall time across workers. These are not sums of GPU times. Allow host RAM for model loading and disk space for projected and synthesized frames, masks, depth files and videos across all timestamps.
 
 For the original single-device inference settings, omit `--gpu_ids` and set the config's `gpu_id` to the desired physical device (e.g. `0`):
 
@@ -168,4 +178,4 @@ Frames are named `{cam}_{time:04d}.png`. The `train_cams` list in the config mus
 
 ## 5. Notes
 
-The main bottleneck in the preprocessing pipeline is ViewCrafter. You can replace it with a more efficient SOTA novel-view synthesis model.
+Use `ddim_steps: 50` as the comparison run for the 25-step profile. Keep the same scene, camera order, clip length, resolution and checkpoint. Compare held-out renders as well as elapsed time; no dual-T4 speed or memory measurement is bundled.

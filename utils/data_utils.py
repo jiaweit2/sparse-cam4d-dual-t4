@@ -1,6 +1,7 @@
 import torch
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset, DataLoader, get_worker_info
 from utils.general_utils import PILtoTorch
+from utils.dual_training import TensorCache
 from PIL import Image
 import numpy as np
 from loguru import logger
@@ -88,7 +89,47 @@ class SharedCameraDataset(Dataset):
 
         return viewpoint_image, gt_alpha_mask
 
-def generate_dataloader(dataset, scene, gaussians, batch_size, train_target_time, test_target_time, workers=16):
+class CompactTrainingImages(Dataset):
+    """Keep recurring opaque PNGs in bytes, with a separate cache per loader worker."""
+
+    def __init__(self, dataset):
+        self.dataset = dataset
+        self.real_images = TensorCache(256 << 20)
+
+    def __len__(self):
+        return len(self.dataset)
+
+    def __getitem__(self, index):
+        camera = self.dataset.viewpoint_stack[index]
+        if not camera.meta_only:
+            return camera.image, index, camera.gt_alpha_mask
+
+        def load():
+            with Image.open(camera.image_path) as image:
+                if image.mode == "RGB" and "transparency" not in image.info:
+                    rgb = torch.from_numpy(np.array(image.resize(camera.resolution))).permute(2, 0, 1)
+                    return rgb, torch.ones(1, 1, 1)
+            return self.dataset.load_image(camera)
+
+        rgb, alpha = self.real_images.get(index, load) if camera.is_true_image else load()
+        # Keep cached storage and all full-resolution camera depths out of
+        # multiprocessing shared memory. Only the prefetched batch crosses IPC.
+        if camera.is_true_image and get_worker_info() is not None:
+            rgb, alpha = rgb.clone(), alpha.clone()
+        return rgb, index, alpha
+
+
+def training_targets(rgb, alpha, device):
+    rgb = rgb.to(device, non_blocking=True)
+    alpha = alpha.to(device, non_blocking=True)
+    if rgb.dtype == torch.uint8:
+        rgb = rgb.float().div_(255)
+        alpha = alpha.expand(1, *rgb.shape[-2:])
+    return rgb, alpha
+
+
+def generate_dataloader(dataset, scene, gaussians, batch_size, train_target_time, test_target_time, workers=16,
+                        compact=False):
     training_dataset = scene.getTrainCameras(target_time=train_target_time)
     testing_dataset = scene.getTestCameras(target_time=test_target_time)
     logger.info(f"Create Dataset with {len(training_dataset)} training data, {len(testing_dataset)} testing data")
@@ -112,7 +153,8 @@ def generate_dataloader(dataset, scene, gaussians, batch_size, train_target_time
     else:
         sampler = None
         logger.info(f"No Sampler inited")
-    training_dataloader = DataLoader(training_dataset, batch_size=batch_size, collate_fn=lambda x: x, drop_last=True, sampler=sampler,
+    loader_data = CompactTrainingImages(training_dataset) if compact else training_dataset
+    training_dataloader = DataLoader(loader_data, batch_size=batch_size, collate_fn=lambda x: x, drop_last=True, sampler=sampler,
                                      num_workers=workers if dataset.dataloader else 0, pin_memory=True,
                                      prefetch_factor=workers if dataset.dataloader else None,
                                      persistent_workers=dataset.dataloader)

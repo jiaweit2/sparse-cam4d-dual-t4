@@ -16,9 +16,8 @@ class DDIMSampler(object):
         self.counter = 0
 
     def register_buffer(self, name, attr):
-        if type(attr) == torch.Tensor:
-            if attr.device != torch.device("cuda"):
-                attr = attr.to(torch.device("cuda"))
+        if isinstance(attr, (torch.Tensor, np.ndarray)):
+            attr = torch.as_tensor(attr, device=self.model.device)
         setattr(self, name, attr)
 
     def make_schedule(self, ddim_num_steps, ddim_discretize="uniform", ddim_eta=0., verbose=True):
@@ -250,10 +249,11 @@ class DDIMSampler(object):
             size = (b, 1, 1, 1, 1)
         else:
             size = (b, 1, 1, 1)
-        a_t = torch.full(size, alphas[index], device=device)
-        a_prev = torch.full(size, alphas_prev[index], device=device)
-        sigma_t = torch.full(size, sigmas[index], device=device)
-        sqrt_one_minus_at = torch.full(size, sqrt_one_minus_alphas[index],device=device)
+        # torch.full with a CUDA scalar synchronizes the host for each coefficient.
+        a_t = alphas[index].float().expand(size)
+        a_prev = alphas_prev[index].float().expand(size)
+        sigma_t = sigmas[index].float().expand(size)
+        sqrt_one_minus_at = sqrt_one_minus_alphas[index].float().expand(size)
 
         # current prediction for x_0
         if self.model.parameterization != "v":
@@ -262,8 +262,8 @@ class DDIMSampler(object):
             pred_x0 = self.model.predict_start_from_z_and_v(x, t, model_output)
 
         if self.model.use_dynamic_rescale:
-            scale_t = torch.full(size, self.ddim_scale_arr[index], device=device)
-            prev_scale_t = torch.full(size, self.ddim_scale_arr_prev[index], device=device)
+            scale_t = self.ddim_scale_arr[index].float().expand(size)
+            prev_scale_t = self.ddim_scale_arr_prev[index].float().expand(size)
             rescale = (prev_scale_t / scale_t)
             pred_x0 *= rescale
 

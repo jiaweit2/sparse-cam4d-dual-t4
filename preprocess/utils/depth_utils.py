@@ -1,13 +1,12 @@
 """Stage 6 (Optional): Align VideoDepthAnything dense depth with RoMa sparse metric depth."""
 import os
 import sys
-import json
 import glob
+import subprocess
+import tempfile
 import numpy as np
 import cv2
 import imageio
-import torch
-import torch.nn as nn
 from tqdm import tqdm
 from loguru import logger
 
@@ -18,11 +17,7 @@ try:
 except ImportError:
     _HAS_EXR = False
 
-# ── RoMa helpers (reused from roma_pcd_utils) ────────────────────────────────
 _SUBMODULES = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "submodules")
-_ROMA_PATH = os.path.join(_SUBMODULES, "RoMa")
-if _ROMA_PATH not in sys.path:
-    sys.path.insert(0, _ROMA_PATH)
 
 
 # ── Depth I/O helpers ─────────────────────────────────────────────────────────
@@ -97,81 +92,8 @@ def align_depth(
 
 # ── RoMa sparse depth projection ─────────────────────────────────────────────
 
-def _parse_transform(data: dict):
-    K = np.array([
-        [data["fx"], 0, data["cx"]],
-        [0, data["fy"], data["cy"]],
-        [0, 0, 1],
-    ])
-    c2w = np.array(data["transform_matrix"])[:3]
-    size = (data["height"], data["width"])
-    return K, c2w, data["file_path"], size
-
-
-def _c2w_to_w2c(c2w):
-    h = np.vstack([c2w, [0, 0, 0, 1]])
-    return np.linalg.inv(h)[:3]
-
-
-def _scale_K(K, orig_size, target_size):
-    oh, ow = orig_size
-    th, tw = target_size
-    return np.diag([tw / ow, th / oh, 1.0]) @ K
-
-
-def get_roma_sparse_depth(
-    output_root: str,
-    target_time: int,
-    transforms_data: list,
-    roma_model,
-) -> tuple:
-    """Run RoMa on all adjacent camera pairs at target_time, project 3D points → sparse depth.
-
-    Returns:
-        ref_depths: (N, H, W) float32
-        confs: (N, H, W) uint8
-        (H, W): output resolution
-    """
-    ts_workspace = os.path.join(output_root, "preprocess", f"time_{target_time:04d}")
-    N = len(transforms_data)
-    device = next(roma_model.parameters()).device
-    H_r, W_r = roma_model.get_output_resolution()
-
-    from romatch import roma_indoor  # ensure import available
-    from PIL import Image as PILImage
-
-    all_pts = []
-    for i in range(N - 1):
-        K1, c2w1, p1, s1 = _parse_transform(transforms_data[i])
-        K2, c2w2, p2, s2 = _parse_transform(transforms_data[i + 1])
-        fp1 = os.path.join(output_root, p1)
-        fp2 = os.path.join(output_root, p2)
-
-        warp, cert = roma_model.match(fp1, fp2, device=device)
-        matches, _ = roma_model.sample(warp, cert)
-        kpts1, kpts2 = roma_model.to_pixel_coordinates(matches, H_r, W_r, H_r, W_r)
-        border = 10
-        m = (
-            (kpts1[:, 0] > border) & (kpts1[:, 0] < W_r - border) &
-            (kpts1[:, 1] > border) & (kpts1[:, 1] < H_r - border) &
-            (kpts2[:, 0] > border) & (kpts2[:, 0] < W_r - border) &
-            (kpts2[:, 1] > border) & (kpts2[:, 1] < H_r - border)
-        )
-        kpts1n = kpts1[m].cpu().numpy()
-        kpts2n = kpts2[m].cpu().numpy()
-
-        K1s = _scale_K(K1, s1, (H_r, W_r))
-        K2s = _scale_K(K2, s2, (H_r, W_r))
-        P1 = K1s @ _c2w_to_w2c(c2w1)
-        P2 = K2s @ _c2w_to_w2c(c2w2)
-        pts4d = cv2.triangulatePoints(
-            P1, P2, kpts1n.T.astype(np.float32), kpts2n.T.astype(np.float32)
-        )
-        pts3d = (pts4d[:3] / pts4d[3:]).T
-        all_pts.append(pts3d)
-
-    if not all_pts:
-        raise RuntimeError("RoMa returned no matches")
+def project_sparse_depth(transforms_data, all_pts):
+    from .roma_pcd_utils import _parse_transform, _c2w_to_w2c
     pts3d_all = np.concatenate(all_pts, axis=0)
 
     # Project points to each cam's image plane
@@ -179,8 +101,8 @@ def get_roma_sparse_depth(
     pts_h = np.concatenate([pts3d_all, np.ones((N_pts, 1))], axis=1)  # (N,4)
 
     ref_depths, confs = [], []
-    for i in range(N):
-        K, c2w, _, size = _parse_transform(transforms_data[i])
+    for camera in transforms_data:
+        K, c2w, _, size = _parse_transform(camera)
         H_out, W_out = size
         P = K @ _c2w_to_w2c(c2w)
         proj = (P @ pts_h.T).T  # (N,3)
@@ -189,13 +111,10 @@ def get_roma_sparse_depth(
         u = np.round(uv[:, 0]).astype(int)
         v = np.round(uv[:, 1]).astype(int)
         valid = (u >= 0) & (u < W_out) & (v >= 0) & (v < H_out) & (z > 0)
-        ref_d = np.zeros((H_out, W_out), dtype=np.float32)
-        conf = np.zeros((H_out, W_out), dtype=np.uint8)
-        for ii in np.where(valid)[0]:
-            uu, vv, zz = u[ii], v[ii], z[ii]
-            if conf[vv, uu] == 0 or zz < ref_d[vv, uu]:
-                ref_d[vv, uu] = zz
-                conf[vv, uu] = 1
+        ref_d = np.full((H_out, W_out), np.inf, dtype=np.float32)
+        np.minimum.at(ref_d, (v[valid], u[valid]), z[valid])
+        conf = np.isfinite(ref_d).astype(np.uint8)
+        ref_d[conf == 0] = 0
         ref_depths.append(ref_d)
         confs.append(conf)
 
@@ -210,6 +129,8 @@ def run_vda_inference(
     train_cams: list,
     vda_path: str,
     vda_submodule: str = None,
+    checkpoint: str = None,
+    expected_frames: int = None,
 ) -> str:
     """Convert per-cam images to video and run VideoDepthAnything inference.
 
@@ -219,30 +140,36 @@ def run_vda_inference(
     if vda_submodule is None:
         vda_submodule = os.path.join(_SUBMODULES, "VideoDepthAnything")
 
+    vda_submodule = os.path.abspath(vda_submodule)
+    vda_path = os.path.abspath(vda_path)
     os.makedirs(vda_path, exist_ok=True)
     for cam in train_cams:
         cam_dir = os.path.join(cam_root, cam)
         if not os.path.isdir(cam_dir):
             cam_dir = cam_root  # flat layout: images directly in cam_root
-        input_video = os.path.join(vda_path, f"{cam}.mp4")
-        # Stitch frames to video
-        os.system(
-            f'ffmpeg -framerate 30 -pattern_type glob '
-            f'-i "{cam_dir}/{cam}_*.png" '
-            f'-c:v libx264 -pix_fmt yuv444p "{input_video}" -v quiet -y'
-        )
         exr_dir = os.path.join(vda_path, f"{cam}_depths_exr")
-        exr_files = glob.glob(os.path.join(exr_dir, "*.exr"))
-        if exr_files:
-            logger.info(f"VDA EXR already exists for {cam} ({len(exr_files)} frames), skipping")
+        pattern = os.path.join(cam_dir, f"{cam}_*.png")
+        count = expected_frames or len(glob.glob(pattern))
+        expected = [os.path.join(exr_dir, f"frame_{i:05d}.exr") for i in range(count)]
+        if expected and all(os.path.isfile(p) and os.path.getsize(p) for p in expected):
+            logger.info(f"VDA EXR already exists for {cam} ({count} frames), skipping")
             continue
-        run_cmd = (
-            f"cd {vda_submodule} && python run.py "
-            f"--input_video {input_video} "
-            f"--output_dir {vda_path} --max_res 1352 --save_exr"
-        )
+        input_video = os.path.join(vda_path, f"{cam}.mp4")
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-framerate", "30", "-pattern_type", "glob",
+                        "-i", pattern, "-c:v", "libx264", "-pix_fmt", "yuv444p", input_video], check=True)
         logger.info(f"Running VideoDepthAnything for {cam}")
-        os.system(run_cmd)
+        # The pinned VDA CLI reads ./checkpoints relative to its working directory.
+        worker = os.path.join(os.path.dirname(_SUBMODULES), "vda_worker.py")
+        with tempfile.TemporaryDirectory(dir=vda_path) as work:
+            os.mkdir(os.path.join(work, "checkpoints"))
+            relative = "checkpoints/video_depth_anything_vitl.pth"
+            source = checkpoint or os.path.join(vda_submodule, relative)
+            os.symlink(os.path.abspath(source), os.path.join(work, relative))
+            subprocess.run([sys.executable, worker, os.path.join(vda_submodule, "run.py"), str(count),
+                            "--input_video", input_video, "--output_dir", vda_path,
+                            "--max_res", "1352", "--save_exr"], cwd=work, check=True)
+        if not expected or not all(os.path.isfile(p) and os.path.getsize(p) for p in expected):
+            raise RuntimeError(f"Incomplete VideoDepthAnything output for {cam}: expected {count} frames")
     return vda_path
 
 
@@ -253,92 +180,43 @@ def vis_depth(depth_root: str, train_cams: list) -> None:
     import matplotlib.cm as cm
     colormap = np.array(cm.get_cmap("inferno").colors)
 
-    all_depths = {}
-    for cam in train_cams:
-        npy_files = sorted(glob.glob(os.path.join(depth_root, cam, "*.npy")))
-        all_depths[cam] = [np.load(p, allow_pickle=True).squeeze() for p in npy_files]
-
-    # Global normalization across all cams
-    d_min = min(d.min() for depths in all_depths.values() for d in depths)
-    d_max = max(d.max() for depths in all_depths.values() for d in depths)
-
-    for cam in train_cams:
-        depths_arr = np.stack(all_depths[cam], axis=0)
-        normed = np.clip((depths_arr - d_min) / (d_max - d_min + 1e-8), 0, 1)
-        normed_u8 = (normed * 255).astype(np.uint8)
-        vis = (colormap[normed_u8] * 255).astype(np.uint8)
-
+    files = {cam: sorted(glob.glob(os.path.join(depth_root, cam, "*.npy"))) for cam in train_cams}
+    d_min, d_max = np.inf, -np.inf
+    for paths in files.values():
+        for path in paths:
+            depth = np.load(path, mmap_mode="r")
+            d_min, d_max = min(d_min, depth.min()), max(d_max, depth.max())
+    for cam, paths in files.items():
         save_path = os.path.join(depth_root, f"{cam}.mp4")
-        writer = imageio.get_writer(
+        with imageio.get_writer(
             save_path, fps=30, codec="libx264",
             ffmpeg_log_level="error", pixelformat="yuv444p",
             ffmpeg_params=["-crf", "10"],
-        )
-        for frame in tqdm(vis, desc=f"Writing {cam}.mp4"):
-            writer.append_data(frame)
-        writer.close()
+        ) as writer:
+            for path in tqdm(paths, desc=f"Writing {cam}.mp4"):
+                normed = np.clip((np.load(path).squeeze() - d_min) / (d_max - d_min + 1e-8), 0, 1)
+                writer.append_data((colormap[(normed * 255).astype(np.uint8)] * 255).astype(np.uint8))
         logger.info(f"Saved depth video → {save_path}")
 
 
 # ── Main Stage 6 entry point ──────────────────────────────────────────────────
 
-def run_video_depth(
-    output_root: str,
-    cam_root: str,
-    train_cams: list,
-    Nframes: int,
-    transforms_fn: str,
-    roma_model,
-    vda_path: str = None,
-    video_len: int = 25,
-    skip: int = 1,
-    depth_folder: str = "depth",
-):
-    """Stage 6: align VideoDepthAnything dense depth with RoMa sparse metric depth.
-
-    Steps:
-        A. Run VDA inference (if vda_path is None or missing EXR files).
-        B. Per-frame: get_roma_sparse_depth → align_depth → save .npy.
-        C. vis_depth: generate {cam}.mp4 visualization.
-    """
-    depth_root = os.path.join(output_root, depth_folder)
-    for cam in train_cams:
+def align_frame(depth_root, vda_path, train_cams, t, transforms_data, points):
+    refs, confs, size = project_sparse_depth(transforms_data, points)
+    for i, cam in enumerate(train_cams):
+        path = os.path.join(vda_path, f"{cam}_depths_exr", f"frame_{t:05d}.exr")
+        disparity = get_vda_infer(path, target_size=size) / 100.0
         os.makedirs(os.path.join(depth_root, cam), exist_ok=True)
+        save_path = os.path.join(depth_root, cam, f"{cam}_{t:04d}_depth.npy")
+        align_depth(refs[i], confs[i], disparity, save_path=save_path)
 
-    # ── A. VDA inference ──────────────────────────────────────────────────────
-    if vda_path is None:
-        vda_path = os.path.join(depth_root, "vda")
-    vda_path = run_vda_inference(output_root, cam_root, train_cams, vda_path)
 
-    # ── Load anchor camera list ───────────────────────────────────────────────
-    t0_workspace = os.path.join(output_root, "preprocess", "time_0000")
-    json_path = os.path.join(t0_workspace, transforms_fn)
-    with open(json_path) as f:
-        all_transforms = json.load(f)
-    all_transforms = sorted(all_transforms, key=lambda x: x["id"])
-    stride = (video_len - 1) // skip
-    transforms_data = all_transforms[::stride][:len(train_cams)]
-
-    # ── B. Per-frame alignment ────────────────────────────────────────────────
-    for t in tqdm(range(Nframes), desc="Aligning depth"):
-        # Update file_paths to current timestamp
-        for i, cam in enumerate(train_cams):
-            transforms_data[i]["file_path"] = os.path.join("images", f"{cam}_{t:04d}.png")
-
-        refs, confs, (H, W) = get_roma_sparse_depth(
-            output_root, t, transforms_data, roma_model
-        )
-
-        vda_paths = [
-            os.path.join(vda_path, f"{cam}_depths_exr", f"frame_{t:05d}.exr")
-            for cam in train_cams
-        ]
-        infers_raw = [get_vda_infer(p, target_size=(H, W)) for p in vda_paths]
-        infers = np.stack(infers_raw, axis=0) / 100.0  # VDA scale factor
-
-        for i, cam in enumerate(train_cams):
-            save_path = os.path.join(depth_root, cam, f"{cam}_{t:04d}_depth.npy")
-            align_depth(refs[i], confs[i], infers[i], save_path=save_path)
-
-    # ── C. Visualization ──────────────────────────────────────────────────────
+def run_video_depth(output_root, cam_root, train_cams, Nframes, transforms_fn, roma_model,
+                    vda_path=None, video_len=25, skip=1, depth_folder="depth"):
+    from .roma_pcd_utils import roma_frames
+    depth_root = os.path.join(output_root, depth_folder)
+    vda_path = vda_path or os.path.join(depth_root, "vda")
+    run_vda_inference(output_root, cam_root, train_cams, vda_path, expected_frames=Nframes)
+    roma_frames(output_root, transforms_fn, train_cams, Nframes, roma_model, video_len, skip,
+                cloud=False, depth_root=depth_root, vda_path=vda_path)
     vis_depth(depth_root, train_cams)

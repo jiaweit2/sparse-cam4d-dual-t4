@@ -13,6 +13,7 @@ import torch
 import torch.nn.functional as F
 from torch.autograd import Variable
 from math import exp
+from functools import lru_cache
 from torchmetrics import MultiScaleStructuralSimilarityIndexMeasure
 from torchmetrics.image import StructuralSimilarityIndexMeasure
 
@@ -36,26 +37,35 @@ def create_window(window_size, channel):
     window = Variable(_2D_window.expand(channel, 1, window_size, window_size).contiguous())
     return window
 
-def ssim(img1, img2, window_size=11, size_average=True, mask=None):
+@lru_cache(maxsize=8)
+def _ssim_window(window_size, channel, device, dtype):
+    return create_window(window_size, channel).to(device=device, dtype=dtype)
+
+
+def ssim(img1, img2, window_size=11, size_average=True, mask=None, target_cache=None, target_key=None):
     channel = img1.size(-3)
-    window = create_window(window_size, channel)
+    window = _ssim_window(window_size, channel, img1.device, img1.dtype)
+    return _ssim(img1, img2, window, window_size, channel, size_average, mask, target_cache, target_key)
 
-    if img1.is_cuda:
-        window = window.cuda(img1.get_device())
-    window = window.type_as(img1)
-
-    return _ssim(img1, img2, window, window_size, channel, size_average, mask)
-
-def _ssim(img1, img2, window, window_size, channel, size_average=True, mask=None):
+def _ssim(img1, img2, window, window_size, channel, size_average=True, mask=None, target_cache=None, target_key=None):
     mu1 = F.conv2d(img1, window, padding=window_size // 2, groups=channel)
-    mu2 = F.conv2d(img2, window, padding=window_size // 2, groups=channel)
+
+    def target_stats():
+        mu = F.conv2d(img2, window, padding=window_size // 2, groups=channel)
+        var = F.conv2d(img2 * img2, window, padding=window_size // 2, groups=channel) - mu.pow(2)
+        return mu, var
+
+    if target_cache is not None and target_key is not None and not img2.requires_grad:
+        key = (target_key, img2.shape, img2.device, img2.dtype, window_size)
+        mu2, sigma2_sq = target_cache.get(key, target_stats)
+    else:
+        mu2, sigma2_sq = target_stats()
 
     mu1_sq = mu1.pow(2)
     mu2_sq = mu2.pow(2)
     mu1_mu2 = mu1 * mu2
 
     sigma1_sq = F.conv2d(img1 * img1, window, padding=window_size // 2, groups=channel) - mu1_sq
-    sigma2_sq = F.conv2d(img2 * img2, window, padding=window_size // 2, groups=channel) - mu2_sq
     sigma12 = F.conv2d(img1 * img2, window, padding=window_size // 2, groups=channel) - mu1_mu2
 
     C1 = 0.01 ** 2

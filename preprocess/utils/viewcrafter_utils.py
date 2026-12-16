@@ -1,12 +1,14 @@
 """Stage 2b: ViewCrafter wrapper — generate pseudo views per timestamp."""
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 import torch
 import torchvision.transforms.functional as TF
 from PIL import Image
 from loguru import logger
 
 from utils import load_submodule  # noqa: E402
+from utils.workspace import available_workspace, attention_tokens, vae_frames
 
 _SUBMODULES = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "submodules")
 _VC_PATH = os.path.join(_SUBMODULES, "ViewCrafter")
@@ -33,6 +35,7 @@ def build_viewcrafter_model(
     config_path: str = None,
     device: str = "cuda:0",
     t4_mode: bool = False,
+    ddim_steps: int = 50,
 ) -> ViewCrafter:
     """Instantiate ViewCrafter model (no save_dir yet; set per-workspace via set_save_dir)."""
     model = ViewCrafter(
@@ -42,9 +45,18 @@ def build_viewcrafter_model(
         config_path=config_path,
         device=device,
         t4_mode=t4_mode,
+        ddim_steps=ddim_steps,
     )
-    logger.info("ViewCrafter model loaded")
+    logger.info(f"ViewCrafter model loaded: {ddim_steps} DDIM steps")
     return model
+
+
+def _load_clip(folder, files):
+    frames = []
+    for fname in files:
+        with Image.open(os.path.join(folder, fname)) as image:
+            frames.append(TF.pil_to_tensor(image.convert("RGB")))
+    return torch.stack(frames).permute(0, 2, 3, 1)
 
 
 def run_viewcrafter(
@@ -87,24 +99,29 @@ def run_viewcrafter(
         raise ValueError(f"Expected {expected} projected frames at {workspace}, got {len(render_files)}")
     logger.info(f"[ViewCrafter] Generating {len(img_ori)-1} clips at {workspace}")
 
+    folder = os.path.join(workspace, pts_render_dir)
     diffusion_results = None
-    for i in range(len(img_ori) - 1):
-        logger.info(f"[ViewCrafter] Clip {i+1}/{len(img_ori)-1}")
-        start = i * (video_length - 1)
-        end = start + video_length
-        frames = []
-        for fname in render_files[start:end]:
-            with Image.open(os.path.join(workspace, pts_render_dir, fname)) as image:
-                frames.append(TF.to_tensor(image.convert("RGB")))
-        renderings = torch.stack(frames).permute(0, 2, 3, 1)
-        del frames
-        if diffusion_results is None:
-            diffusion_results = renderings.new_empty((expected, *renderings.shape[1:]))
-        clip = viewcrafter_model.run(renderings.to(viewcrafter_model.device), save=False)
-        diffusion_results[start:end].copy_(clip)
-        diffusion_results[start] = renderings[0]
-        diffusion_results[end - 1] = renderings[-1]
-        del clip, renderings
+    with ThreadPoolExecutor(1) as reader:
+        pending = reader.submit(_load_clip, folder, render_files[:video_length])
+        for start in range(0, expected - 1, video_length - 1):
+            end = start + video_length
+            frames = pending.result()
+            if end < expected:
+                pending = reader.submit(_load_clip, folder, render_files[end-1:end-1+video_length])
+            if diffusion_results is None:
+                diffusion_results = torch.empty((expected, *frames.shape[1:]), dtype=torch.float32)
+            model = viewcrafter_model
+            if model.t4_mode:
+                budget = available_workspace(model.device)
+                for block in model.transformer_blocks:
+                    block.batch_token_limit = attention_tokens(budget, block.norm1.normalized_shape[0])
+                model.diffusion.vae_batch = vae_frames(budget, video_length)
+            renderings = frames.to(model.device).float().div_(255)
+            clip = model.run(renderings, save=False)
+            diffusion_results[start:end].copy_(clip)
+            diffusion_results[start] = frames[0].float() / 255
+            diffusion_results[end - 1] = frames[-1].float() / 255
+            del clip, renderings, frames
 
     save_render(diffusion_results, os.path.join(workspace, diffusion_dir))
     save_video(diffusion_results, os.path.join(workspace, "diffusion_vc.mp4"))

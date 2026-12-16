@@ -61,8 +61,12 @@ class ViewCrafterParams:
 
 
 class ViewCrafter:
-    def __init__(self, save_dir=None, mode='sparse', ckpt_path=None, config_path=None, device='cuda:0', t4_mode=False):
+    def __init__(self, save_dir=None, mode='sparse', ckpt_path=None, config_path=None, device='cuda:0',
+                 t4_mode=False, ddim_steps=50):
         self.opts = ViewCrafterParams(ckpt_path=ckpt_path, config_path=config_path, mode=mode, device=device)
+        if ddim_steps not in (25, 50):
+            raise ValueError("ddim_steps must be 25 or 50")
+        self.opts.ddim_steps = ddim_steps
         if save_dir and os.path.exists(save_dir):
             self.opts.save_dir = save_dir
         else:
@@ -85,15 +89,18 @@ class ViewCrafter:
         model_config['params']['unet_config']['params']['use_checkpoint'] = False
         self.model_config = model_config
         model = instantiate_from_config(model_config)
+        self.transformer_blocks = []
+        self.conditioning_cache = {} if self.t4_mode else None
         if self.t4_mode:
             from lvdm.modules.attention import BasicTransformerBlock, CrossAttention
+            model.model.diffusion_model.share_frame_context = True
             # Store the autocast UNet weights once, retaining FP32 norms and schedules.
             for module in model.model.diffusion_model.modules():
                 if isinstance(module, (torch.nn.Linear, torch.nn.Conv1d, torch.nn.Conv2d, torch.nn.Conv3d)):
                     module.half()
                 if isinstance(module, BasicTransformerBlock):
-                    module.batch_token_limit = 65536
-                if isinstance(module, CrossAttention) and module.spatial:
+                    self.transformer_blocks.append(module)
+                if isinstance(module, CrossAttention) and not module.relative_position:
                     module.use_sdpa = True
                     module.forward = module.efficient_forward
         model = model.to(self.device)
@@ -110,14 +117,8 @@ class ViewCrafter:
         self.noise_shape = [self.opts.bs, channels, n_frames, h, w]
 
     def reset_diffusion(self):
-        model = instantiate_from_config(self.model_config)
-        model = model.to(self.device)
-        model.cond_stage_model.device = self.device
-        model.perframe_ae = self.opts.perframe_ae
-        assert os.path.exists(self.opts.ckpt_path), "Error: checkpoint Not Found!"
-        model = load_model_checkpoint(model, self.opts.ckpt_path)
-        model.eval()
-        self.diffusion = model
+        del self.diffusion
+        self.setup_diffusion()
 
     def run_diffusion(self, renderings, condition_index=[0]):
         prompts = [self.opts.prompt]
@@ -128,7 +129,7 @@ class ViewCrafter:
                 self.opts.ddim_steps, self.opts.ddim_eta, self.opts.unconditional_guidance_scale,
                 self.opts.cfg_img, self.opts.frame_stride, self.opts.text_input,
                 self.opts.multiple_cond_cfg, self.opts.timestep_spacing, self.opts.guidance_rescale,
-                condition_index
+                condition_index, conditioning_cache=self.conditioning_cache
             )
         return torch.clamp(batch_samples[0][0].permute(1, 2, 3, 0), -1., 1.)
 

@@ -15,12 +15,10 @@ from plyfile import PlyData, PlyElement
 # ── COLMAP path resolution ────────────────────────────────────────────────────
 
 def _get_colmap_cmd() -> str:
-    os.environ["GLOG_minloglevel"] = "1"
     conda_prefix = os.environ.get("CONDA_PREFIX")
     if conda_prefix:
         colmap_path = os.path.join(conda_prefix, "bin", "colmap")
         if os.path.isfile(colmap_path):
-            os.environ["LD_LIBRARY_PATH"] = os.path.join(conda_prefix, "lib")
             return colmap_path
         logger.warning(f"COLMAP not found at {colmap_path}, using system colmap")
     else:
@@ -30,7 +28,10 @@ def _get_colmap_cmd() -> str:
 
 def _do_system(cmd_list: list) -> None:
     logger.debug("Running: " + shlex.join(cmd_list))
-    result = subprocess.run(cmd_list, stdout=subprocess.DEVNULL)
+    env = dict(os.environ, GLOG_minloglevel="1", CUDA_VISIBLE_DEVICES="")
+    if os.path.isabs(cmd_list[0]) and os.environ.get("CONDA_PREFIX"):
+        env["LD_LIBRARY_PATH"] = os.path.join(os.environ["CONDA_PREFIX"], "lib")
+    result = subprocess.run(cmd_list, stdout=subprocess.DEVNULL, env=env)
     if result.returncode != 0:
         raise RuntimeError(f"Command failed (rc={result.returncode}): {shlex.join(cmd_list)}")
 
@@ -39,22 +40,16 @@ def _do_system(cmd_list: list) -> None:
 
 def store_ply_with_time(path: str, xyz: np.ndarray, rgb: np.ndarray, time: np.ndarray = None) -> None:
     """Save point cloud to PLY, optionally with per-point time attribute."""
-    if time is None:
-        dtype = [("x", "f4"), ("y", "f4"), ("z", "f4"),
-                 ("nx", "f4"), ("ny", "f4"), ("nz", "f4"),
-                 ("red", "u1"), ("green", "u1"), ("blue", "u1")]
-        normals = np.zeros_like(xyz)
-        attributes = np.concatenate((xyz, normals, rgb), axis=1)
-    else:
-        dtype = [("x", "f4"), ("y", "f4"), ("z", "f4"),
-                 ("nx", "f4"), ("ny", "f4"), ("nz", "f4"),
-                 ("red", "u1"), ("green", "u1"), ("blue", "u1"),
-                 ("time", "f4")]
-        normals = np.zeros_like(xyz)
-        attributes = np.concatenate((xyz, normals, rgb, time.reshape(-1, 1)), axis=1)
-
-    elements = np.empty(xyz.shape[0], dtype=dtype)
-    elements[:] = list(map(tuple, attributes))
+    dtype = [("x", "f4"), ("y", "f4"), ("z", "f4"),
+             ("nx", "f4"), ("ny", "f4"), ("nz", "f4"),
+             ("red", "u1"), ("green", "u1"), ("blue", "u1")]
+    if time is not None:
+        dtype.append(("time", "f4"))
+    elements = np.zeros(len(xyz), dtype=dtype)
+    elements["x"], elements["y"], elements["z"] = xyz.T
+    elements["red"], elements["green"], elements["blue"] = rgb.T
+    if time is not None:
+        elements["time"] = time.reshape(-1)
     PlyData([PlyElement.describe(elements, "vertex")]).write(path)
 
 
@@ -72,23 +67,11 @@ def load_ply(path: str):
 # ── COLMAP text readers ───────────────────────────────────────────────────────
 
 def read_points3d_text(path: str):
-    xyzs = rgbs = errors = None
-    with open(path) as fid:
-        for line in fid:
-            line = line.strip()
-            if not line or line[0] == "#":
-                continue
-            elems = line.split()
-            xyz = np.array(tuple(map(float, elems[1:4])))
-            rgb = np.array(tuple(map(int, elems[4:7])))
-            error = np.array(float(elems[7]))
-            if xyzs is None:
-                xyzs, rgbs, errors = xyz[None], rgb[None], error[None]
-            else:
-                xyzs = np.append(xyzs, xyz[None], axis=0)
-                rgbs = np.append(rgbs, rgb[None], axis=0)
-                errors = np.append(errors, error[None], axis=0)
-    return xyzs, rgbs, errors
+    # Skip the variable-length track after ERROR without repeatedly growing arrays.
+    data = np.loadtxt(path, usecols=range(1, 8), ndmin=2)
+    if not len(data):
+        raise ValueError(f"COLMAP produced no points in {path}")
+    return data[:, :3], data[:, 3:6].astype(int), data[:, 6:]
 
 
 def read_points3d_binary(path: str):

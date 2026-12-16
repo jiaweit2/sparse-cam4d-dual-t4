@@ -146,11 +146,17 @@ class CrossAttention(nn.Module):
         return self.to_out(out)
     
     def efficient_forward(self, x, context=None, mask=None):
+        if mask is not None or self.relative_position:
+            return CrossAttention.forward(self, x, context, mask)
         spatial_self_attn = (context is None)
         k_ip, v_ip, out_ip = None, None, None
 
         q = self.to_q(x)
         context = default(context, x)
+        # Only the broadcast clip condition has zero frame stride. Project it
+        # once, never reusing self-attention or frame-specific image tokens.
+        if self.use_sdpa and not spatial_self_attn and not torch.is_grad_enabled() and context.stride(0) == 0:
+            context = context[:1]
 
         if self.image_cross_attention and not spatial_self_attn:
             context, context_image = context[:,:self.text_context_len,:], context[:,self.text_context_len:,:]
@@ -165,50 +171,22 @@ class CrossAttention(nn.Module):
             v = self.to_v(context)
 
         b, _, _ = q.shape
-        q, k, v = map(
-            lambda t: t.unsqueeze(3)
-            .reshape(b, t.shape[1], self.heads, self.dim_head)
-            .permute(0, 2, 1, 3)
-            .reshape(b * self.heads, t.shape[1], self.dim_head)
-            .contiguous(),
-            (q, k, v),
-        )
+
         def attend(q, k, v):
-            if not self.use_sdpa:
-                return xformers.ops.memory_efficient_attention(q, k, v, attn_bias=None, op=None)
-            # Four dimensions let PyTorch dispatch to memory-efficient attention on SM75.
-            q, k, v = (t.view(b, self.heads, -1, self.dim_head) for t in (q, k, v))
-            return F.scaled_dot_product_attention(q, k, v).flatten(0, 1)
+            # SDPA accepts strided heads; don't materialize three transposed copies.
+            q, k, v = (t.view(len(t), -1, self.heads, self.dim_head).transpose(1, 2)
+                       .expand(b, -1, -1, -1) for t in (q, k, v))
+            if self.use_sdpa:
+                out = F.scaled_dot_product_attention(q, k, v)
+            else:
+                q, k, v = (t.flatten(0, 1).contiguous() for t in (q, k, v))
+                out = xformers.ops.memory_efficient_attention(q, k, v, attn_bias=None, op=None)
+                out = out.view(b, self.heads, -1, self.dim_head)
+            return out.transpose(1, 2).reshape(b, -1, self.heads * self.dim_head)
 
         out = attend(q, k, v)
-        
-        ## for image cross-attention
         if k_ip is not None:
-            k_ip, v_ip = map(
-                lambda t: t.unsqueeze(3)
-                .reshape(b, t.shape[1], self.heads, self.dim_head)
-                .permute(0, 2, 1, 3)
-                .reshape(b * self.heads, t.shape[1], self.dim_head)
-                .contiguous(),
-                (k_ip, v_ip),
-            )
             out_ip = attend(q, k_ip, v_ip)
-            out_ip = (
-                out_ip.unsqueeze(0)
-                .reshape(b, self.heads, out.shape[1], self.dim_head)
-                .permute(0, 2, 1, 3)
-                .reshape(b, out.shape[1], self.heads * self.dim_head)
-            )
-
-        if exists(mask):
-            raise NotImplementedError
-        out = (
-            out.unsqueeze(0)
-            .reshape(b, self.heads, out.shape[1], self.dim_head)
-            .permute(0, 2, 1, 3)
-            .reshape(b, out.shape[1], self.heads * self.dim_head)
-        )
-        if out_ip is not None:
             if self.image_cross_attention_scale_learnable:
                 out = out + self.image_cross_attention_scale * out_ip * (torch.tanh(self.alpha)+1)
             else:

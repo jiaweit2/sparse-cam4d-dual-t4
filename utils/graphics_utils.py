@@ -54,7 +54,7 @@ def getWorld2View3(R, t, translate=torch.tensor([.0, .0, .0]), scale=1.0):
     Rt[:3, :3] = R.T
     Rt[:3, 3] = t
 
-    if not ((translate==torch.zeros_like(translate)).all() and scale==1.0):
+    if translate is not None and not ((translate==torch.zeros_like(translate)).all() and scale==1.0):
         C2W = torch.linalg.inv(Rt)
         cam_center = C2W[:3, 3]
         cam_center = (cam_center + translate) * scale

@@ -129,7 +129,15 @@ def image_guided_synthesis(model, prompts, videos, noise_shape, n_samples=1, ddi
     img_emb = model.embedder(img) ## blc
     img_emb = model.image_proj_model(img_emb)
 
-    cond_emb = model.get_learned_conditioning(prompts)
+    cache = kwargs.pop("conditioning_cache", None)
+    def fixed(key, compute):
+        if cache is None or model.training or torch.is_grad_enabled():
+            return compute()
+        if key not in cache:
+            cache[key] = compute()
+        return cache[key]
+
+    cond_emb = fixed(tuple(prompts), lambda: model.get_learned_conditioning(prompts))
     cond = {"c_crossattn": [torch.cat([cond_emb,img_emb], dim=1)]}
     if model.model.conditioning_key == 'hybrid':
         z = get_latent_z(model, videos) # b c t h w
@@ -144,11 +152,11 @@ def image_guided_synthesis(model, prompts, videos, noise_shape, n_samples=1, ddi
     if unconditional_guidance_scale != 1.0:
         if model.uncond_type == "empty_seq":
             prompts = batch_size * [""]
-            uc_emb = model.get_learned_conditioning(prompts)
+            uc_emb = fixed(tuple(prompts), lambda: model.get_learned_conditioning(prompts))
         elif model.uncond_type == "zero_embed":
             uc_emb = torch.zeros_like(cond_emb)
-        uc_img_emb = model.embedder(torch.zeros_like(img)) ## b l c
-        uc_img_emb = model.image_proj_model(uc_img_emb)
+        uc_img_emb = fixed((img.shape, img.device, img.dtype),
+                           lambda: model.image_proj_model(model.embedder(torch.zeros_like(img))))
         uc = {"c_crossattn": [torch.cat([uc_emb,uc_img_emb],dim=1)]}
         if model.model.conditioning_key == 'hybrid':
             uc["c_concat"] = [img_cat_cond]

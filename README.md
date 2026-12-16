@@ -67,6 +67,51 @@ balloon1/
 
 ### Running
 
+#### PP02 and Cookie 03: two T4s, 25 DDIM steps
+
+Use a writable checkout with the training extensions above and the [preprocessing dependencies and weights](preprocess/README.md#11-model-checkpoints). Put the six checkpoints together under `weights` using the filenames in that table. From the repository root, run the following in a shell. Adjust the input paths to your Kaggle mounts. The source scene must contain synchronized 1280x720 PNGs under `images/`, e.g. `cam01_0000.png`.
+
+```bash
+set -eo pipefail
+export CUDA_VISIBLE_DEVICES=0,1 TORCH_CUDA_ARCH_LIST=7.5 MAX_JOBS=2
+scene=pp02                   # or cookie03
+steps=25                     # use 50 for the original DDIM step count
+source_scene=/kaggle/input/my-scenes/$scene
+weights=/kaggle/input/my-weights
+data_root=/kaggle/working/data-$steps
+root=$data_root/$scene
+model=/kaggle/working/$scene-$steps
+mkdir -p "$root"
+ln -s "$source_scene/images" "$root/images"
+python scripts/dual_t4_profile.py --scene "$scene" --root "$root" \
+    --weights "$weights" --model-path "$model" --ddim-steps "$steps"
+python preprocess/preprocess.py --config "$root/preprocess.yaml" --gpu_ids 0 1 \
+    2>&1 | tee "$root/preprocess.log"
+python train.py --config "$root/train.yaml" --train_gpus 2
+```
+
+Run setup once per fresh output directory; the generator won't overwrite existing configs. For an already prepared scene, use its `train.yaml` directly. The 25-step setting halves the number of DDIM iterations, **not** the entire runtime, and can change synthesis quality. Ordinary preprocessing configs still default to 50 steps. To use one T4, set `CUDA_VISIBLE_DEVICES=0`, `--gpu_ids 0` and `--train_gpus 1`.
+
+| Profile | Timestamps (inclusive) | ViewCrafter clips | Training images |
+|---|---|---:|---:|
+| `pp02` | 0000–0113 | 228 | 2,850 |
+| `cookie03` | 0000–0203 | 408 | 5,100 |
+
+Both profiles use `cam01`, `cam02`, `cam04` in that order and leave `cam03` and `cam05` untouched. Each timestamp uses two adjacent-camera clips of 25 frames at 1024x576, sharing one endpoint. Of 49 trajectory positions, training uses the three real cameras and 22 synthetic views (`camera_downsample: 2`). The profiles keep 1280x720 training and output, 30,000 iterations, global batch size 2, RoMa + SfM initialization, aligned depth, distortion fields and the original loss weights. No timestamps are dropped.
+
+For evaluation **with original train/test pose files and held-out images**, continue in the same shell:
+
+```bash
+ln -s "$source_scene/transforms_train.json" "$root/transforms_train.json"
+ln -s "$source_scene/transforms_test.json" "$root/transforms_test.json"
+case "$scene" in pp02) frames=114 ;; cookie03) frames=204 ;; esac
+python scripts/postprocess_pose_sfm2ours.py --model_path "$model" --data_root "$data_root" \
+    --scene "$scene" --anchor_cam cam01,cam02,cam04 --frame-count "$frames"
+python render.py --config "$root/train.yaml" --skip_train --iteration 30000
+```
+
+#### Other scenes and training controls
+
 **Kaggle: one scene on two Tesla T4s**
 
 Select the two-T4 accelerator. Use a writable checkout and set `ModelParams.source_path` and `ModelParams.model_path` in `configs/nvidia/balloon1.yaml` to absolute paths (e.g. the prepared scene under `/kaggle/input` and `/kaggle/working/balloon1` for output). Keep `batch_size: 4` for the original four-view update. From the repository root:
@@ -86,7 +131,9 @@ python train.py --config configs/nvidia/balloon1.yaml --train_gpus 2
 
 Run **one** training process, not `torchrun` or two independent trainers. Each device renders and backpropagates alternating views of the same global batch (minimum two views). Gradients use the global batch size, including for odd batches. GPU 0 combines them and owns Adam, the camera poses, densification/pruning, evaluation and checkpoints. `--train_gpus 1` is the default. See [preprocessing](preprocess/README.md#4-running-the-pipeline) for single-device and multi-device options.
 
-Each card must fit its own working set; two 16 GB cards do **not** act as one 32 GB card. Training keeps FP32 parameters and gradients, transfers active spherical harmonics, and recomputes HexPlane activations in chunks of 65,536 points in dual mode. Lower `--deformation_chunk` to reduce activation memory or use `0` to disable recomputation. No resolution, point limit, clip length or iteration count is reduced automatically. Peak allocation and free memory are logged per GPU every 500 iterations. Large clouds, rasterization buffers and topology changes can still exhaust GPU 0.
+Each card must fit its own working set; two 16 GB cards do **not** act as one 32 GB card. Dual training keeps FP32 parameters and gradients and transfers active spherical harmonics. It estimates headroom independently, budgeting at least 3 GiB of reserve on GPU 0 and 2 GiB on GPU 1. It skips HexPlane recomputation when the full pass is estimated to fit, otherwise checkpointing adaptive point chunks. Use `--deformation_chunk 65536` for fixed chunks or `0` to disable recomputation. Large clouds, rasterization buffers and topology changes can still exhaust memory. No resolution, point limit, clip length or iteration count is reduced automatically.
+
+Dual training transfers opaque RGB as bytes from two loader workers (up to 256 MiB of cached real images each). Each device caches fixed real-image SSIM statistics within a fraction of its headroom and clears them before densification. Logs under `<model_path>/log/` report iterations/s, views/s and per-GPU peak allocated/reserved and current free memory every 500 iterations and at the end. Compare the same scene and step count, including the densification phase. Use the stage totals in `preprocess.log` rather than adding overlapping worker times.
 
 Resume an intermediate checkpoint with the same scene, camera order, batch size and config:
 
@@ -97,7 +144,7 @@ python train.py --config configs/nvidia/balloon1.yaml --train_gpus 2 \
 
 Intermediate saves precede the optimizer step, so resume replays that batch. New checkpoints include the learned camera poses, environment optimizer (if enabled) and GPU 0 RNG state. Older checkpoints lack this extra state. Floating-point reduction order can differ from serial training.
 
-Run `python -m unittest discover -s tests -v` for focused checks. The two-device optimizer and native rasterizer checks require two visible CUDA GPUs and the training environment; they skip on a CPU host. T4 peak memory, end-to-end quality and speedup have not been measured.
+Run `python -m unittest discover -s tests -v` for focused checks. The two-device optimizer and native rasterizer checks require two visible CUDA GPUs and the training environment; they skip on a CPU host. T4 peak memory, end-to-end quality and speedup have not been measured. A 6–8 hour run is a goal, not a benchmark.
 
 **1. Training**
 

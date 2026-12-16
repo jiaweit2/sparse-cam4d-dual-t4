@@ -63,18 +63,17 @@ class MixGaussianModel:
         '''
         Setup distortion fields for training. Supports training with multiple distortion fields, each with `piece_length` frames.
         '''
-        i = 0
-        while True:
-            train_target_time = [
-                    (target_ts_train[0] + piece_length * i) * self.min_timestep,
-                    (min(target_ts_train[0] + piece_length * (i + 1), target_ts_train[1])) * self.min_timestep
-                ]
-            if not (train_target_time[0] < train_target_time[1]):
-                break
-            distortion_meta = {'start': train_target_time[0], 'end': train_target_time[1]}
-            self._distortion_meta.append(distortion_meta)
+        # Full-scene configs use either [0, N-1] or [0, N]. Keep legacy ranges
+        # intact and normalize boundaries in the same order as the frame reader.
+        start, stop = (0, self.frame_count) if list(target_ts_train) == [-1] else target_ts_train[:2]
+        if stop == self.frame_count - 1:
+            stop += 1
+        for first in range(start, stop, piece_length):
+            self._distortion_meta.append({
+                "start": first / self.frame_count / self.frame_ratio,
+                "end": min(first + piece_length, stop) / self.frame_count / self.frame_ratio,
+            })
             self._distortion_list.append(deform_network(self.distortion_args).cuda())
-            i += 1
 
     def set_distortion_trainable(self, enabled):
         self._distortion_list.requires_grad_(enabled)
@@ -122,6 +121,7 @@ class MixGaussianModel:
         self._grad_hooks = {}  # 保存所有张量的 hook handle，方便梯度管理
 
         self.frame_ratio = frame_ratio
+        self.frame_count = int(Ntime)
         self.min_timestep = 1.0/Ntime/frame_ratio
         self.setup_functions()
 
@@ -830,39 +830,39 @@ class MixGaussianModel:
 
         return regulation
 
-    def compute_regulation(self, time_smoothness_weight, l1_time_planes_weight, plane_tv_weight):
+    def compute_regulation(self, time_smoothness_weight, l1_time_planes_weight, plane_tv_weight, diagnostics=True):
         # plane_reg = self._plane_regulation()
         # time_reg = self._time_regulation()
         # l1_reg = self._l1_regulation()
         # regulation = plane_tv_weight * plane_reg + time_smoothness_weight * time_reg + l1_time_planes_weight * l1_reg
 
-        regulation = torch.tensor(0.0, device='cuda')
+        regulation = self._xyz.new_zeros(())
         if time_smoothness_weight > 0:
             time_reg = self._time_regulation()
             time_smoothness = time_smoothness_weight * time_reg
             regulation += time_smoothness
-            if torch.isnan(time_reg):
+            if diagnostics and torch.isnan(time_reg):
                 logger.warning("time reg loss is nan")
         else:
-            time_smoothness = torch.tensor(0.0, device='cuda')
+            time_smoothness = self._xyz.new_zeros(())
 
         if l1_time_planes_weight > 0:
             l1_reg = self._l1_regulation()
             l1_time_planes = l1_time_planes_weight * l1_reg
             regulation += l1_time_planes
-            if torch.isnan(l1_reg):
+            if diagnostics and torch.isnan(l1_reg):
                 logger.warning("l1 time plane reg loss is nan")
         else:
-            l1_time_planes = torch.tensor(0.0, device='cuda')
+            l1_time_planes = self._xyz.new_zeros(())
 
         if plane_tv_weight > 0:
             plane_reg = self._plane_regulation()
             plane_tv = plane_tv_weight * plane_reg
             regulation += plane_tv
-            if torch.isnan(plane_reg):
+            if diagnostics and torch.isnan(plane_reg):
                 logger.warning("plane reg loss is nan")
         else:
-            plane_tv = torch.tensor(0.0, device='cuda')
+            plane_tv = self._xyz.new_zeros(())
 
         return regulation, (time_smoothness, l1_time_planes, plane_tv)
     # #-----------------------------------------------------------------------# #

@@ -1,4 +1,5 @@
 import numpy as np
+from functools import cached_property
 import torch
 from utils.graphics_utils import getWorld2View3, getProjectionMatrix, getProjectionMatrixCenterShift
 from kornia import create_meshgrid
@@ -22,6 +23,7 @@ class DifferentiableCamera:
         self.znear = znear
         self.trans = torch.tensor(trans).to(self.data_device)
         self.scale = scale
+        self.identity_normalization = scale == 1.0 and not np.any(trans)
 
         self.T = torch.tensor(T).float().to(self.data_device)
         self.q = self.matrix_to_quaternion(torch.tensor(R)).reshape(4, ).float().to(self.data_device)
@@ -107,7 +109,7 @@ class DifferentiableCamera:
     def FoVy(self):
         return 2 * torch.atan(self.height / (2 * self.fl_y))
 
-    @property
+    @cached_property
     def projection_matrix(self):
         if self.cx > 0:
             return getProjectionMatrixCenterShift(self.znear, self.zfar, self.cx, self.cy, self.fl_x, self.fl_y, self.width, self.height).transpose(0,1).float().to(self.data_device)
@@ -116,7 +118,8 @@ class DifferentiableCamera:
 
     @property
     def world_view_transform(self):
-        return getWorld2View3(self.R, self.T, self.trans, self.scale).transpose(0, 1).float().to(self.data_device)
+        translate = None if self.identity_normalization else self.trans
+        return getWorld2View3(self.R, self.T, translate, self.scale).transpose(0, 1).float().to(self.data_device)
 
     @property
     def full_proj_transform(self):

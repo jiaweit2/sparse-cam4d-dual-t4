@@ -1,5 +1,6 @@
 import sys
 import unittest
+from tempfile import TemporaryDirectory
 from argparse import ArgumentParser
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
@@ -14,7 +15,8 @@ from torch import nn
 
 from utils.dual_training import (
     DualTraining, POINT_LEAVES, ViewResult, ViewStats, active_sh_rest, add_batch_stats, backward_loss,
-    deform_in_chunks, native_sh_features, restore_training_state, training_state,
+    deform_in_chunks, deformation_chunk, device_headroom, native_sh_features, restore_training_state,
+    TensorCache, training_state,
 )
 
 
@@ -93,6 +95,77 @@ class DualTrainingTest(unittest.TestCase):
 
     def test_serial_gradients_and_adam_state(self):
         self.compare_steps(torch.device("cpu"), torch.device("cpu"))
+
+    def test_memory_policy_owner_reserve_and_adaptive_checkpointing(self):
+        with patch("torch.cuda.mem_get_info", return_value=(10 << 30, 16 << 30)), \
+                patch("torch.cuda.memory_reserved", return_value=4 << 30), \
+                patch("torch.cuda.memory_allocated", return_value=4 << 30):
+            owner = device_headroom(torch.device("cuda:0"))
+            peer = device_headroom(torch.device("cuda:1"))
+        self.assertLess(owner, peer)
+        self.assertEqual(deformation_chunk(300000, owner), 0)
+        self.assertLess(deformation_chunk(700000, owner), deformation_chunk(700000, peer))
+        self.assertGreater(deformation_chunk(4000000, 0), 0)
+
+    def test_fixed_ssim_stats_preserve_loss_and_prediction_gradient(self):
+        with patch.dict(sys.modules, {name: Mock() for name in
+                                      ("torchmetrics", "torchmetrics.image", "lpips", "matplotlib", "matplotlib.pyplot")}):
+            from utils.loss_utils import ssim
+        target = torch.rand(3, 16, 16)
+        pred = torch.rand_like(target, requires_grad=True)
+        size = 2 * target.numel() * target.element_size()
+        cache = TensorCache(size)
+        for key in ("frame_a", "frame_a", "frame_b"):
+            expected = ssim(pred, target)
+            result = ssim(pred, target, target_cache=cache, target_key=key)
+            torch.testing.assert_close(expected, result)
+            torch.testing.assert_close(torch.autograd.grad(expected, pred), torch.autograd.grad(result, pred))
+            self.assertEqual(cache.used, size)
+            self.assertEqual(len(cache.entries), 1)
+        cache.resize(0)
+        self.assertEqual(cache.used, 0)
+        self.assertFalse(cache.entries)
+
+    def test_byte_loader_matches_opaque_and_transparent_targets(self):
+        from PIL import Image
+        with patch.dict(sys.modules, {"pointops2_cuda": ModuleType("pointops2_cuda")}):
+            from utils.data_utils import SharedCameraDataset, CompactTrainingImages, training_targets
+        with TemporaryDirectory() as folder:
+            for channels in (3, 4):
+                path = str(Path(folder) / "image.png")
+                data = np.arange(16 * 16 * channels, dtype=np.uint8).reshape(16, 16, channels)
+                Image.fromarray(data).save(path)
+                cam = SimpleNamespace(image_path=path, resolution=(11, 9), image_width=11, image_height=9,
+                                      meta_only=True, is_true_image=True)
+                dataset = SharedCameraDataset([cam], False, None, None, cache_activate=False)
+                loader = CompactTrainingImages(dataset)
+                rgb, _, mask = dataset[0]
+                packed, index, alpha = loader[0]
+                self.assertIs(dataset.viewpoint_stack[index], cam)
+                self.assertEqual(packed.dtype, torch.uint8 if channels == 3 else torch.float32)
+                torch.testing.assert_close(training_targets(packed, alpha, "cpu"), (rgb, mask), rtol=0, atol=0)
+                self.assertIs(loader[0][0], packed)
+
+    def test_fixed_projection_preserves_live_camera_gradients(self):
+        package = ModuleType("scene")
+        package.__path__ = [str(Path(__file__).resolve().parents[1] / "scene")]
+        with patch.dict(sys.modules, {"scene": package, "kornia": Mock()}):
+            from scene.differentiable_cameras import DifferentiableCamera
+            from utils.graphics_utils import getWorld2View3, getProjectionMatrixCenterShift
+        cam = DifferentiableCamera(0, np.eye(3), [1., 2., 3.], 1280, 720, 630, 350, 780, 790, "cpu")
+        cam.requires_grad_(True)
+        for _ in range(2):
+            view = getWorld2View3(cam.R, cam.T, cam.trans, cam.scale).T
+            proj = getProjectionMatrixCenterShift(cam.znear, cam.zfar, cam.cx, cam.cy, cam.fl_x, cam.fl_y,
+                                                  cam.width, cam.height).T
+            expected = view @ proj
+            torch.testing.assert_close(cam.full_proj_transform, expected)
+            torch.testing.assert_close(cam.camera_center, view.inverse()[3, :3])
+            torch.testing.assert_close(torch.autograd.grad(cam.full_proj_transform.sum(), (cam.q, cam.T)),
+                                       torch.autograd.grad(expected.sum(), (cam.q, cam.T)))
+            with torch.no_grad():
+                cam.T.add_(0.1)
+                cam.q[1].add_(0.05)
 
     @unittest.skipUnless(torch.cuda.device_count() >= 2, "requires two CUDA GPUs")
     def test_cross_device_gradients_and_adam_state(self):
@@ -301,7 +374,7 @@ class DualTrainingTest(unittest.TestCase):
         package.__path__ = [str(Path(__file__).resolve().parents[1] / "scene")]
         with patch.dict(sys.modules, {"scene": package, "simple_knn._C": SimpleNamespace(distCUDA2=None),
                                       "pointops2_cuda": ModuleType("pointops2_cuda")}):
-            from scene.deformation import deform_network
+            from scene.deformation import deform_network, poc_fre
             from scene.mix_gaussian_model import MixGaussianModel
 
         parser = ArgumentParser()
@@ -312,6 +385,14 @@ class DualTrainingTest(unittest.TestCase):
                                      resolution=[8, 8, 8, 4, 4])
         hidden.multires = [1, 2]
         hidden.apply_film_modulate = True
+        with patch.object(nn.Module, "cuda", lambda module: module):
+            for count in (114, 204):
+                bounds = MixGaussianModel(3, distortion_args=hidden, frame_ratio=0.1, Ntime=count)
+                bounds.setup_distortion_fields([0, count - 1], piece_length=50)
+                for t in range(count):
+                    active = [i for i, span in enumerate(bounds._distortion_meta)
+                              if span["start"] <= t / count / 0.1 < span["end"]]
+                    self.assertEqual(active, [t // 50])
         model = MixGaussianModel(3, gaussian_dim=4, rot_4d=True, sh_degree_t=2, distortion_args=hidden)
         model._distortion_meta = [dict(start=0., end=1.)]
         field = deform_network(hidden)
@@ -329,10 +410,18 @@ class DualTrainingTest(unittest.TestCase):
         model.denom.fill_(4)
         model.t_gradient_accum.fill_(3)
 
-        inputs = (model._xyz, model._scaling, model._rotation, model._opacity, torch.rand(5, 2))
-        full = field(*inputs[:4], None, inputs[4])
+        inputs = (model._xyz, model._scaling, model._rotation, model._opacity, torch.rand(1, 2).expand(5, -1))
+        # Original field evaluated FiLM per point and concatenated positional encodings.
+        full = field.deformation_net(poc_fre(inputs[0], field.pos_poc),
+                                     poc_fre(inputs[1], field.rotation_scaling_poc),
+                                     poc_fre(inputs[2], field.rotation_scaling_poc),
+                                     inputs[3], None, None, inputs[4].clone())
+        field.deformation_net.grid.diagnostics = False
+        torch.testing.assert_close(model.compute_regulation(0.1, 0.2, 0.3, diagnostics=False),
+                                   model.compute_regulation(0.1, 0.2, 0.3))
         chunked = deform_in_chunks(field, *inputs, chunk_size=2)
         torch.testing.assert_close(full, chunked)
+        torch.testing.assert_close(full, field(*inputs[:4], None, inputs[4]))
 
         def loss(outputs):
             return sum(x.square().sum() for x in outputs if x is not None)

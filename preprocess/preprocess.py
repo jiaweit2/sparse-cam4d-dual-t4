@@ -18,7 +18,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-from parallel_views import generate_views, resolve_devices, view_jobs
+from parallel_views import check_inputs, generate_geometry, generate_views, measure, resolve_devices, view_jobs
 
 
 def _setup_gpu(gpu_id: int) -> None:
@@ -47,14 +47,15 @@ def preprocess(config_file: str, gpu_ids=None) -> None:
     cam_root = os.path.join(here, cfg.cam_root) if not os.path.isabs(cfg.cam_root) else cfg.cam_root
     output_root = os.path.join(here, cfg.output_root) if not os.path.isabs(cfg.output_root) else cfg.output_root
     os.makedirs(output_root, exist_ok=True)
+    cfg.cam_root, cfg.output_root = cam_root, output_root
+    if cfg.get("vda_ckpt"):
+        cfg.vda_ckpt = os.path.join(here, cfg.vda_ckpt)
 
     train_cams: list = list(cfg.train_cams)
     diff_folder: str = cfg.get("diff_folder_name", "diffusion")
     sparse_folder: str = cfg.get("sparse_folder_name", "sparse")
     depth_folder: str = cfg.get("depth_folder_name", "depth")
     video_length: int = cfg.get("video_length", 25)
-    skip: int = cfg.get("skip", 1)
-    device: str = cfg.get("device", "cuda")
 
     # workspace = e.g. "preprocess/time_0000" relative to output_root
     t0_workspace = os.path.join(output_root, cfg.workspace)
@@ -62,26 +63,25 @@ def preprocess(config_file: str, gpu_ids=None) -> None:
     # ── Build file lists (needed by stages 2, 4, 5, 6) ───────────────────────
     from utils.vggt_utils import load_filelists
     ts_filelists, cam_filelists = load_filelists(cam_root, train_cams)
+    check_inputs(cfg, cam_filelists)
     timestamps = sorted(ts_filelists.keys())
     Nframes = len(timestamps)
     logger.info(f"Found {Nframes} timestamps, {len(train_cams)} train cams")
 
-    # ── Stage 2: Pseudo-view generation ───────────────────────────────────────
+    def reconstruct():
+        from utils.sfm_utils import run_sfm
+        with measure("CPU COLMAP", 1, "reconstructions", gpu=False):
+            run_sfm(workspace=t0_workspace, diffusion_dir=diff_folder,
+                    sparse_folder=sparse_folder, shared_intrinsics=False)
+
+    overlap = bool(devices) and cfg.get("run_pseudo_views", True) and cfg.get("run_sfm", True)
     if cfg.get("run_pseudo_views", True):
         logger.info("=== Stage 2: VGGT + ViewCrafter pseudo-view generation ===")
         jobs = view_jobs(t0_workspace, ts_filelists, len(train_cams))
-        generate_views(cfg, jobs, devices)
+        generate_views(cfg, jobs, devices, sfm=reconstruct if overlap else None)
 
-    # ── Stage 3: SfM at time=0 ────────────────────────────────────────────────
-    if cfg.get("run_sfm", True):
-        logger.info("=== Stage 3: SfM reconstruction at time=0 ===")
-        from utils.sfm_utils import run_sfm
-        run_sfm(
-            workspace=t0_workspace,
-            diffusion_dir=diff_folder,
-            sparse_folder=sparse_folder,
-            shared_intrinsics=False,
-        )
+    if cfg.get("run_sfm", True) and not overlap:
+        reconstruct()
 
     # ── Stage 4: Transform extension ──────────────────────────────────────────
     if cfg.get("run_transforms", True):
@@ -98,58 +98,9 @@ def preprocess(config_file: str, gpu_ids=None) -> None:
             depth_folder=depth_folder,
         )
 
-    # ── Stage 5: RoMa point cloud merging (optional) ─────────────────────────
-    if cfg.get("run_roma_pcd", False):
-        logger.info("=== Stage 5: RoMa foreground point cloud merging ===")
-        from utils.roma_pcd_utils import (
-            generate_motion_masks, build_roma_model, run_roma_pcd
-        )
-        generate_motion_masks(output_root, cam_root, train_cams,
-                              flowformer_ckpt=cfg.flowformer_ckpt)
-        roma_model = build_roma_model(
-            roma_indoor_ckpt=cfg.roma_indoor_ckpt,
-            dinov2_ckpt=cfg.dinov2_ckpt,
-            device=device,
-        )
-        # transforms_fn expected at time_0000/sfm_transforms.json (output of colmap2blender)
-        run_roma_pcd(
-            output_root=output_root,
-            train_cams=train_cams,
-            Nframes=Nframes,
-            transforms_fn="sfm_transforms.json",
-            roma_model=roma_model,
-            video_len=video_length,
-            skip=skip,
-            sparse_folder=sparse_folder,
-            ply_fn="vc_roma_sfm_300.ply",
-        )
-
-    # ── Stage 6: Video depth alignment (optional) ─────────────────────────────
-    if cfg.get("run_video_depth", False):
-        logger.info("=== Stage 6: Video depth alignment ===")
-        from utils.depth_utils import run_video_depth
-
-        # RoMa model may already be loaded; reuse if available, else build
-        if not cfg.get("run_roma_pcd", False):
-            from utils.roma_pcd_utils import build_roma_model
-            roma_model = build_roma_model(
-                roma_indoor_ckpt=cfg.roma_indoor_ckpt,
-                dinov2_ckpt=cfg.dinov2_ckpt,
-                device=device,
-            )
-
-        run_video_depth(
-            output_root=output_root,
-            cam_root=cam_root,
-            train_cams=train_cams,
-            Nframes=Nframes,
-            transforms_fn="sfm_transforms.json",
-            roma_model=roma_model,
-            vda_path=cfg.get("vda_path", None),
-            video_len=video_length,
-            skip=skip,
-            depth_folder=depth_folder,
-        )
+    if cfg.get("run_roma_pcd", False) or cfg.get("run_video_depth", False):
+        with measure("Geometry and depth total", Nframes, "timestamps", gpu=False):
+            generate_geometry(cfg, Nframes, devices)
 
     logger.info("=== SparseCam4D preprocessing complete ===")
 

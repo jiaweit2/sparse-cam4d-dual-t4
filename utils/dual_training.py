@@ -1,5 +1,6 @@
 """One scene, two rendering devices, one optimizer and topology owner."""
 from contextlib import nullcontext
+from collections import OrderedDict
 from copy import copy, deepcopy
 from typing import NamedTuple, Optional
 
@@ -9,6 +10,49 @@ from torch.utils.checkpoint import checkpoint
 
 POINT_LEAVES = ("_xyz", "_features_dc", "_features_rest", "_opacity", "_scaling",
                 "_rotation", "_t", "_scaling_t", "_rotation_r", "env_map")
+
+
+class TensorCache:
+    """Byte-bounded LRU for immutable, detached targets on a single device."""
+
+    def __init__(self, budget):
+        self.entries = OrderedDict()
+        self.used = 0
+        self.resize(budget)
+
+    def resize(self, budget):
+        self.budget = budget
+        while self.entries and self.used > budget:
+            _, (_, size) = self.entries.popitem(last=False)
+            self.used -= size
+
+    def get(self, key, compute):
+        if key in self.entries:
+            self.entries.move_to_end(key)
+            return self.entries[key][0]
+        values = compute()
+        size = sum(t.numel() * t.element_size() for t in values)
+        if size <= self.budget:
+            self.entries[key] = (values, size)
+            self.used += size
+            self.resize(self.budget)
+        return values
+
+
+def device_headroom(device):
+    free, total = torch.cuda.mem_get_info(device)
+    idle = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+    reserve = (3 if device.index == 0 else 2) << 30
+    return max(0, free + idle // 2 - max(reserve, total // 8))
+
+
+def deformation_chunk(points, headroom):
+    # Allow for dense SH gradients and rasterizer state before budgeting
+    # pointwise FP32 planes, MLP activations and their backward temporaries.
+    affordable = max(0, headroom - points * 2048) // (16 << 10)
+    if affordable >= points:
+        return 0
+    return max(8192, affordable // 8192 * 8192)
 
 
 def active_sh_rest(model):
@@ -92,6 +136,7 @@ class ViewResult(NamedTuple):
     stats: Optional[ViewStats]
     metrics: Optional[tuple]
     visible: torch.Tensor
+    finite: Optional[torch.Tensor] = None
 
 
 def backward_loss(model, loss, real_rgb, points, radii, batch_size, densifying):

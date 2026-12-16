@@ -632,9 +632,14 @@ class LatentDiffusion(DDPM):
             results = self.get_first_stage_encoding(encoder_posterior).detach()
         else:  ## consume less GPU memory but slower
             results = []
-            for index in range(x.shape[0]):
-                frame_batch = self.first_stage_model.encode(x[index:index+1,:,:,:])
-                frame_result = self.get_first_stage_encoding(frame_batch).detach()
+            step = getattr(self, "vae_batch", 1) if self.encoder_type == "2d" else 1
+            for index in range(0, x.shape[0], step):
+                frame_batch = self.first_stage_model.encode(x[index:index+step])
+                noise = None
+                if step > 1 and isinstance(frame_batch, DiagonalGaussianDistribution):
+                    # Match the original per-frame CPU draws even for a short final batch.
+                    noise = torch.cat([torch.randn(frame_batch.mean[:1].shape) for _ in range(len(frame_batch.mean))])
+                frame_result = self.get_first_stage_encoding(frame_batch, noise=noise).detach()
                 results.append(frame_result)
             results = torch.cat(results, dim=0)
 
@@ -656,8 +661,9 @@ class LatentDiffusion(DDPM):
             results = self.first_stage_model.decode(z, **kwargs)
         else:
             results = []
-            for index in range(z.shape[0]):
-                frame_z = 1. / self.scale_factor * z[index:index+1,:,:,:]
+            step = getattr(self, "vae_batch", 1) if self.encoder_type == "2d" else 1
+            for index in range(0, z.shape[0], step):
+                frame_z = 1. / self.scale_factor * z[index:index+step,:,:,:]
                 frame_result = self.first_stage_model.decode(frame_z, **kwargs)
                 results.append(frame_result)
             results = torch.cat(results, dim=0)

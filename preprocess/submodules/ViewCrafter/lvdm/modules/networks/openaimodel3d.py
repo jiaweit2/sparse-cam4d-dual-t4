@@ -558,6 +558,8 @@ class UNetModel(nn.Module):
             context_text = context_text.repeat_interleave(repeats=t, dim=0)
             context_img = rearrange(context_img, 'b (t l) c -> (b t) l c', t=t)
             context = torch.cat([context_text, context_img], dim=1)
+        elif b == 1 and getattr(self, "share_frame_context", False) and not torch.is_grad_enabled():
+            context = context.expand(t, -1, -1)
         else:
             context = context.repeat_interleave(repeats=t, dim=0)
         emb = emb.repeat_interleave(repeats=t, dim=0)
